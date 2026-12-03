@@ -1,21 +1,41 @@
 // ============================================================================
 // БУМАЖНЫЙ СКАЛЬПИНГ 1H — только расчёт, без ордеров на бирже.
-// Правила проверены на истории (30 монет, 1H, 09.2024–11.2026; train/test; 93% из 216 вариантов параметров
-// в плюсе на обоих периодах). Здесь та же логика, что в бэктесте, чтобы результат «вживую» сравнивать с тестом:
-//  • вход: режим рынка разрешает вход (1D тренд + подтверждение 4H) и монета прошла фильтр; на 1H RSI(14) за 3 часа
-//    до сигнальной свечи был ≤ 35 (шорт: ≥ 65), а сигнальная свеча закрылась обратно за EMA20 → вход по открытию следующего часа;
-//  • тейк: +1.5 ATR(1H) от входа;
-//  • цена против на 2 и 4 ATR: доливка 1.0x и 1.5x — только после часовой свечи разворота в сторону сделки;
-//    после доливки тейк = средняя + 1 ATR, а в свече доливки тейк не засчитывается;
-//  • не больше 2 доливок, стопа нет; не закрылась за 120 часов — закрытие по рынку;
+// Версия 2 (03.12.2026). Проверена на истории: 496 монет Binance, 1H, 06.2025–11.2026, train/test, счёт по часам
+// с плавающим результатом. Здесь та же логика, что в бэктесте, чтобы результат «вживую» сравнивать с тестом:
+//  • монеты: все USDT-фьючерсы с оборотом за 24 ч ≥ 100 млн $;
+//  • вход: режим рынка разрешает вход (1D тренд + подтверждение 4H), монета прошла фильтр качества,
+//    монета не «сонная» (ход за 7 суток по тренду не в диапазоне −3%…+5%), сделка не против режима BTC;
+//    на 1H RSI(14) за 3 часа до сигнальной свечи был ≤ 45 (шорт: ≥ 55), а сигнальная свеча закрылась обратно
+//    за EMA20 → вход по открытию следующего часа;
+//  • доливки 1 → +1 → +2 (размеры 1 и 2 от первой ноги): только когда цена прошла −2 / −4 ATR(1H) от входа
+//    И часовая свеча выбила минимум последних 24 часов (шорт: максимум), но закрылась обратно (вынос стопов);
+//  • выход: трейлинг — с +1 ATR от средней цены стоп идёт за ценой на 0.5 ATR; фиксированного тейка нет;
+//  • защита: после всех доливок часовая свеча против нас ≥ 3 ATR (новость) → закрыть по рынку;
+//  • не закрылась за 168 часов — закрытие по рынку; не больше 8 позиций в одну сторону;
 //  • издержки: 0.07% (комиссия + проскальзывание) на каждое открытие и закрытие каждой ноги.
+// Позиции версии 1 (RSI ≤ 35, тейк +1.5 ATR, 30 монет), открытые до обновления, доводятся по старым правилам.
 // ============================================================================
 
-export const PAPER_SCALP_COINS = 'BTC,ETH,SOL,XRP,BNB,DOGE,ADA,LINK,AVAX,DOT,LTC,NEAR,UNI,APT,ARB,OP,SUI,INJ,AAVE,TRX,ATOM,ETC,HBAR,ENA,WLD,TIA,SEI,TAO,FIL,BCH'
-  .split(',')
-  .map((c) => `${c}/USDT:USDT`);
-
 export const PAPER_SCALP_RULES = {
+  version: 2,
+  minTurnoverUsd: 100_000_000,
+  rsiDip: 45,
+  dipLookback: 3,
+  sleepyMomPct: [-3, 5] as [number, number],
+  dcaAtAtr: [2, 4],
+  dcaSizes: [1, 2],
+  sweepLookback: 24,
+  trailStartAtr: 1,
+  trailDistAtr: 0.5,
+  shockAtr: 3,
+  horizonBars: 168,
+  maxPerSide: 8,
+  costPerSide: 0.0007,
+  unitNotionalUsd: 250, // для пересчёта в $: 10$ маржи × плечо 25
+};
+
+/** Правила версии 1 — только для доведения позиций, открытых до обновления. */
+const PAPER_SCALP_RULES_V1 = {
   rsiDip: 35,
   dipLookback: 3,
   tpAtr: 1.5,
@@ -24,7 +44,6 @@ export const PAPER_SCALP_RULES = {
   tpFromAvgAtr: 1,
   horizonBars: 120,
   costPerSide: 0.0007,
-  unitNotionalUsd: 250, // для пересчёта в $: 10$ маржи × плечо 25
 };
 
 export interface Bar1h {
@@ -57,7 +76,10 @@ export interface PaperScalpPosition {
   bars_held: number;
   closed_ts?: number;
   exit_price?: number;
-  exit_reason?: 'take_profit' | 'time_exit';
+  exit_reason?: 'take_profit' | 'time_exit' | 'trailing' | 'shock';
+  v?: number; // версия правил (нет — версия 1)
+  trail_on?: boolean; // трейлинг включён
+  ext?: number; // лучшая цена с момента включения трейлинга
   ret?: number; // итог в долях номинала первой ноги, после издержек
   note?: string;
 }
@@ -103,9 +125,10 @@ const atrSeries = (cs: Bar1h[], n = 14) => {
 export function evaluatePaperScalpSignal(
   closed: Bar1h[],
   regimeDir: number,
-  coinOk: boolean
+  coinOk: boolean,
+  btcDir: number
 ): { dir: 1 | -1; atr: number; signalTs: number; reason: string } | null {
-  if (!regimeDir || !coinOk || closed.length < 100) return null;
+  if (!regimeDir || !coinOk || closed.length < 200) return null;
   const closes = closed.map((c) => c.close);
   const e20 = ema(closes, 20);
   const rsi = rsiSeries(closes);
@@ -113,6 +136,9 @@ export function evaluatePaperScalpSignal(
   const i = closed.length - 1;
   const d = regimeDir > 0 ? 1 : -1;
   const R = PAPER_SCALP_RULES;
+  if (btcDir * d < 0) return null; // против режима BTC не входим
+  const mom7 = (100 * d * (closes[i] - closes[i - 168])) / closes[i - 168];
+  if (mom7 > R.sleepyMomPct[0] && mom7 < R.sleepyMomPct[1]) return null; // «сонная» монета
   let dipped = false;
   for (let j = i - R.dipLookback; j < i; j++) {
     if (j > 0 && (d > 0 ? rsi[j] <= R.rsiDip : rsi[j] >= 100 - R.rsiDip)) dipped = true;
@@ -124,7 +150,7 @@ export function evaluatePaperScalpSignal(
     dir: d as 1 | -1,
     atr: atr[i],
     signalTs: closed[i].timestamp,
-    reason: `RSI(1H) был ${d > 0 ? '≤' : '≥'} ${d > 0 ? R.rsiDip : 100 - R.rsiDip}, свеча закрылась ${d > 0 ? 'выше' : 'ниже'} EMA20`,
+    reason: `RSI(1H) был ${d > 0 ? '≤' : '≥'} ${d > 0 ? R.rsiDip : 100 - R.rsiDip}, свеча закрылась ${d > 0 ? 'выше' : 'ниже'} EMA20, ход за 7 дней ${mom7.toFixed(1)}%`,
   };
 }
 
@@ -142,7 +168,9 @@ export function openPaperScalpPosition(
     signal_ts: sig.signalTs,
     atr: sig.atr,
     legs: [{ size: 1, entry: entryBar.open, ts: entryBar.timestamp }],
-    tp: entryBar.open + sig.dir * R.tpAtr * sig.atr,
+    tp: entryBar.open + sig.dir * R.trailStartAtr * sig.atr, // цена включения трейлинга
+    v: 2,
+    trail_on: false,
     adds: 0,
     touched: -1,
     last_bar_ts: entryBar.timestamp - 3_600_000,
@@ -155,16 +183,89 @@ const legsValue = (pos: PaperScalpPosition, px: number) =>
   pos.legs.reduce((s, l) => s + (pos.dir * l.size * (px - l.entry)) / l.entry, 0);
 const legsUnits = (pos: PaperScalpPosition) => pos.legs.reduce((s, l) => s + l.size, 0);
 const openCost = (pos: PaperScalpPosition) => PAPER_SCALP_RULES.costPerSide * legsUnits(pos);
+const legsAvg = (pos: PaperScalpPosition) => pos.legs.reduce((s, l) => s + l.size * l.entry, 0) / legsUnits(pos);
 
 /** Плавающий результат открытой позиции по цене px (доля номинала первой ноги, с издержками входа и будущего выхода). */
 export function paperScalpFloating(pos: PaperScalpPosition, px: number): number {
   return legsValue(pos, px) - 2 * openCost(pos);
 }
 
-/** Обработать одну ЗАКРЫТУЮ часовую свечу. prevClose — закрытие предыдущего часа. Возвращает true, если позиция закрылась. */
-export function managePaperScalpBar(pos: PaperScalpPosition, bar: Bar1h, prevClose: number): boolean {
-  if (pos.status !== 'open' || bar.timestamp <= pos.last_bar_ts) return false;
+/**
+ * Обработать одну ЗАКРЫТУЮ часовую свечу. prev — закрытые часы ДО этой свечи (нужны последние 24).
+ * Возвращает true, если позиция закрылась.
+ */
+export function managePaperScalpBar(pos: PaperScalpPosition, bar: Bar1h, prev: Bar1h[]): boolean {
+  if (pos.status !== 'open' || bar.timestamp <= pos.last_bar_ts || !prev.length) return false;
+  if (pos.v !== 2) return managePaperScalpBarV1(pos, bar, prev[prev.length - 1].close);
   const R = PAPER_SCALP_RULES;
+  const d = pos.dir;
+  const e0 = pos.legs[0].entry;
+  const a = pos.atr;
+  const end = bar.timestamp + 3_600_000;
+  pos.last_bar_ts = bar.timestamp;
+  pos.bars_held += 1;
+  const adv = d > 0 ? bar.low : bar.high;
+  const fav = d > 0 ? bar.high : bar.low;
+  const cl = bar.close;
+  // 1) трейлинг-стоп, выставленный по прошлым свечам (если час открылся за стопом — исполнение по открытию)
+  if (pos.trail_on && pos.ext !== undefined) {
+    const lvl = pos.ext - d * R.trailDistAtr * a;
+    if (d > 0 ? adv <= lvl : adv >= lvl) {
+      closePaper(pos, d > 0 ? Math.min(lvl, bar.open) : Math.max(lvl, bar.open), end, 'trailing');
+      return true;
+    }
+  }
+  // 2) доливка: уровень −2/−4 ATR пройден и свеча выбила минимум 24 часов, но закрылась обратно
+  let added = false;
+  if (pos.adds < R.dcaAtAtr.length) {
+    const lvl = e0 - d * R.dcaAtAtr[pos.adds] * a;
+    if (pos.touched < 0 && (d > 0 ? adv <= lvl : adv >= lvl)) pos.touched = pos.adds;
+    const win = prev.slice(-R.sweepLookback);
+    const lo = Math.min(...win.map((b) => b.low));
+    const hi = Math.max(...win.map((b) => b.high));
+    const sweep = d > 0 ? bar.low < lo && cl > lo : bar.high > hi && cl < hi;
+    if (pos.touched === pos.adds && sweep) {
+      pos.legs.push({ size: R.dcaSizes[pos.adds], entry: cl, ts: bar.timestamp });
+      pos.adds += 1;
+      pos.touched = -1;
+      added = true;
+    }
+  }
+  // 3) защита от новости: после всех доливок свеча против нас ≥ 3 ATR
+  if (pos.adds === R.dcaAtAtr.length && -d * (cl - bar.open) >= R.shockAtr * a) {
+    closePaper(pos, cl, end, 'shock');
+    return true;
+  }
+  // 4) трейлинг: включается с +1 ATR от средней, стоп в 0.5 ATR за лучшей ценой (не в свече доливки)
+  if (!added) {
+    const avg = legsAvg(pos);
+    if (!pos.trail_on) {
+      if (d > 0 ? fav >= avg + R.trailStartAtr * a : fav <= avg - R.trailStartAtr * a) {
+        pos.trail_on = true;
+        pos.ext = fav;
+      }
+    } else {
+      pos.ext = d > 0 ? Math.max(pos.ext!, fav) : Math.min(pos.ext!, fav);
+    }
+    if (pos.trail_on) {
+      const lvl = pos.ext! - d * R.trailDistAtr * a;
+      if (d > 0 ? cl <= lvl : cl >= lvl) {
+        closePaper(pos, lvl, end, 'trailing'); // после нового экстремума цена в этом же часе ушла за стоп
+        return true;
+      }
+    }
+  }
+  pos.tp = pos.trail_on ? pos.ext! - d * R.trailDistAtr * a : legsAvg(pos) + d * R.trailStartAtr * a;
+  if (pos.bars_held >= R.horizonBars) {
+    closePaper(pos, cl, end, 'time_exit');
+    return true;
+  }
+  return false;
+}
+
+/** Ведение позиции по правилам версии 1 (тейк, доливки после свечи разворота, 120 часов). */
+function managePaperScalpBarV1(pos: PaperScalpPosition, bar: Bar1h, prevClose: number): boolean {
+  const R = PAPER_SCALP_RULES_V1;
   const d = pos.dir;
   const e0 = pos.legs[0].entry;
   const a = pos.atr;
@@ -197,7 +298,7 @@ export function managePaperScalpBar(pos: PaperScalpPosition, bar: Bar1h, prevClo
   return false;
 }
 
-function closePaper(pos: PaperScalpPosition, px: number, ts: number, reason: 'take_profit' | 'time_exit') {
+function closePaper(pos: PaperScalpPosition, px: number, ts: number, reason: NonNullable<PaperScalpPosition['exit_reason']>) {
   pos.status = 'closed';
   pos.exit_price = px;
   pos.closed_ts = ts;
