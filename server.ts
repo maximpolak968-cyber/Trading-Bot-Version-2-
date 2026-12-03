@@ -6835,6 +6835,12 @@ async function startServer() {
         total_usd: rets.reduce((a, b) => a + b, 0) * U,
         floating_usd: openOut.filter((p) => p.v === 2).reduce((a, p) => a + p.floating_usd, 0),
         by_month: [...months.entries()].sort().map(([m, usd]) => ({ month: m, usd })),
+        by_entry: Object.fromEntries(
+          (['pullback', 'spring'] as const).map((e) => {
+            const rows = closedV2.filter((p) => (p.entry_type || 'pullback') === e);
+            return [e, { closed: rows.length, usd: rows.reduce((a, p) => a + (p.ret || 0), 0) * U }];
+          })
+        ),
       },
     });
   });

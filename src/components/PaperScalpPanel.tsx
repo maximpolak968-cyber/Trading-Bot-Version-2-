@@ -14,6 +14,7 @@ type Pos = {
   exit_reason?: string;
   v?: number;
   trail_on?: boolean;
+  entry_type?: string;
   price?: number;
   avg_entry?: number;
   units?: number;
@@ -28,7 +29,7 @@ type Data = {
   legacy_closed?: number;
   open: Pos[];
   closed: Pos[];
-  stats: { closed: number; wins: number; avg_ret: number; total_usd: number; floating_usd: number; by_month: Array<{ month: string; usd: number }> };
+  stats: { closed: number; wins: number; avg_ret: number; total_usd: number; floating_usd: number; by_month: Array<{ month: string; usd: number }>; by_entry?: Record<string, { closed: number; usd: number }> };
 };
 
 const short = (p: string) => p.split('/')[0];
@@ -67,7 +68,7 @@ export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
         <div className="font-semibold text-white">Бумажный скальпинг 1H · проверка без ордеров</div>
         <div className="text-[10.5px] text-[#9ca3af]">
           Правила v2: все фьючерсы на криптовалюты, кроме BTC и ETH, с оборотом ≥ 100 млн $ (сейчас {data.coins}). Вход на откате по тренду (RSI ≤ 45 → возврат за EMA20,
-          режим 1D+4H, фильтр монет, без «сонных» монет и без входов против BTC). Доливки 1 → +1 → +2 только на выносе минимума 24 ч
+          режим 1D+4H, фильтр монет, без «сонных» монет и без входов против BTC); второй вход — Wyckoff spring/upthrust по тренду (прокол узкого диапазона 72 ч с объёмом и возврат внутрь, отмечен «W»). Доливки 1 → +1 → +2 только на выносе минимума 24 ч
           после −2 / −4 ATR. Выход трейлингом: с +1 ATR от средней, стоп в 0.5 ATR за ценой. После всех доливок свеча против нас ≥ 3 ATR —
           закрытие. Максимум 7 суток, до 8 позиций в одну сторону. Позиция = {data.unit_usd}$ номинала (10$ маржи × 25). Идёт с {dt(data.started_at)}.
           {data.legacy_closed ? ` Итоги считаются только по v2; закрытых по старым правилам: ${data.legacy_closed}.` : ''}
@@ -98,7 +99,7 @@ export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
             <tbody>
               {data.open.map((p) => (
                 <tr key={p.id} className="border-t border-[#242930]">
-                  <td>{short(p.pair)}</td>
+                  <td>{short(p.pair)}{p.entry_type === 'spring' ? ' W' : ''}</td>
                   <td className={p.dir > 0 ? 'text-[#10b981]' : 'text-[#ef4444]'}>{p.dir > 0 ? 'LONG' : 'SHORT'}</td>
                   <td className="text-right">{fmtPx(p.avg_entry || p.legs[0].entry)}</td>
                   <td className={`text-right ${p.trail_on ? 'text-[#10b981]' : 'text-[#9ca3af]'}`}>{p.v === 2 ? (p.trail_on ? '◆ ' : '') : 'v1 '}{fmtPx(p.tp)}</td>
@@ -120,7 +121,7 @@ export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
             <tbody>
               {data.closed.slice(0, 40).map((p) => (
                 <tr key={p.id} className="border-t border-[#242930]">
-                  <td>{short(p.pair)}</td>
+                  <td>{short(p.pair)}{p.entry_type === 'spring' ? ' W' : ''}</td>
                   <td className={p.dir > 0 ? 'text-[#10b981]' : 'text-[#ef4444]'}>{p.dir > 0 ? 'LONG' : 'SHORT'}</td>
                   <td title={(EXIT[p.exit_reason || 'time_exit'] || EXIT.time_exit)[0]}>{dt(p.closed_ts)} {(EXIT[p.exit_reason || 'time_exit'] || EXIT.time_exit)[1]}</td>
                   <td className="text-right">{p.adds}</td>
@@ -131,6 +132,11 @@ export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
           </table>
         )}
       </div>
+      {s.by_entry && s.closed > 0 && (
+        <div className="text-[10.5px] text-[#9ca3af]">
+          По входам: откат — {s.by_entry.pullback?.closed || 0} сделок, {usd(s.by_entry.pullback?.usd || 0)}; Wyckoff (W) — {s.by_entry.spring?.closed || 0} сделок, {usd(s.by_entry.spring?.usd || 0)}
+        </div>
+      )}
       {s.by_month.length > 0 && (
         <div>
           <div className="font-semibold text-white mb-1">По месяцам</div>
