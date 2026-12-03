@@ -297,6 +297,18 @@ export class SqliteBotDatabase {
         note TEXT
       );
 
+      -- Бумажный скальпинг 1H: позиции считаются без ордеров на бирже (проверка стратегии на живых данных)
+      CREATE TABLE IF NOT EXISTS paper_scalp (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        pair TEXT NOT NULL,
+        status TEXT NOT NULL,
+        opened_ts INTEGER NOT NULL,
+        closed_ts INTEGER,
+        ret REAL,
+        data TEXT NOT NULL,
+        UNIQUE(pair, opened_ts)
+      );
+
       -- Журнал сигналов разворота, на которые смотрел бот, и их фактический исход
       CREATE TABLE IF NOT EXISTS reversal_journal (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -857,6 +869,34 @@ export class SqliteBotDatabase {
         .run(outcome, barsToOutcome, Date.now(), id);
     } catch {
       // ignore
+    }
+  }
+
+  /** Бумажный скальпинг: сохранить позицию (вставка или обновление по id). Возвращает id. */
+  public savePaperScalp(pos: { id?: number; pair: string; status: string; opened_ts: number; closed_ts?: number; ret?: number }): number {
+    const data = JSON.stringify(pos);
+    if (pos.id) {
+      this.db
+        .prepare(`UPDATE paper_scalp SET status = ?, closed_ts = ?, ret = ?, data = ? WHERE id = ?`)
+        .run(pos.status, pos.closed_ts ?? null, pos.ret ?? null, data, pos.id);
+      return pos.id;
+    }
+    const r = this.db
+      .prepare(`INSERT OR IGNORE INTO paper_scalp (pair, status, opened_ts, closed_ts, ret, data) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(pos.pair, pos.status, pos.opened_ts, pos.closed_ts ?? null, pos.ret ?? null, data);
+    const id = Number(r.lastInsertRowid || 0);
+    if (id) this.db.prepare(`UPDATE paper_scalp SET data = ? WHERE id = ?`).run(JSON.stringify({ ...pos, id }), id);
+    return id;
+  }
+
+  public listPaperScalp(status?: 'open' | 'closed', limit = 500): any[] {
+    try {
+      const rows = status
+        ? (this.db.prepare(`SELECT id, data FROM paper_scalp WHERE status = ? ORDER BY opened_ts DESC LIMIT ?`).all(status, limit) as any[])
+        : (this.db.prepare(`SELECT id, data FROM paper_scalp ORDER BY opened_ts DESC LIMIT ?`).all(limit) as any[]);
+      return rows.map((r) => ({ ...JSON.parse(r.data), id: Number(r.id) }));
+    } catch {
+      return [];
     }
   }
 
