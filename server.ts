@@ -4341,15 +4341,41 @@ let reversalJournalResolving = false;
 /** Проставляет исход сигналам журнала, для которых уже прошли свечи 4H после сигнала. */
 // ============================================================================
 // БУМАЖНЫЙ СКАЛЬПИНГ 1H (src/bot/paperScalp.ts): раз в час, после закрытия свечи, ведём бумажные позиции
-// и ищем новые сигналы по всем USDT-фьючерсам с оборотом ≥ 100 млн $. Ордера на биржу НЕ отправляются — только расчёт и журнал.
+// и ищем новые сигналы по всем фьючерсам на криптовалюты (кроме BTC и ETH) с оборотом ≥ 100 млн $. Ордера на биржу НЕ отправляются — только расчёт и журнал.
 // ============================================================================
 let paperScalpRunning = false;
 let paperScalpLastHour = 0;
 const paperScalpStartedAt = Date.now();
 let paperScalpUniverse: string[] = [];
 let paperScalpUniverseAt = 0;
+let paperScalpCryptoSymbols: { at: number; set: Set<string> } = { at: 0, set: new Set() };
+/** Бессрочные USDT-контракты на криптовалюты (у Binance underlyingType = COIN; акции, ETF и сырьё — другие типы). Обновляем раз в 6 часов. */
+async function loadPaperScalpCryptoSymbols(): Promise<Set<string>> {
+  if (paperScalpCryptoSymbols.set.size && Date.now() - paperScalpCryptoSymbols.at < 6 * 3_600_000) return paperScalpCryptoSymbols.set;
+  for (const url of ['https://fapi.binance.com/fapi/v1/exchangeInfo', 'https://fapi1.binance.com/fapi/v1/exchangeInfo']) {
+    try {
+      const res = await fetchWithTimeout(url, 10000);
+      if (!res.ok) continue;
+      const info = await res.json();
+      const set = new Set<string>(
+        (info?.symbols || [])
+          .filter((x: any) => x.quoteAsset === 'USDT' && x.contractType === 'PERPETUAL' && x.status === 'TRADING' && x.underlyingType === 'COIN')
+          .map((x: any) => String(x.symbol))
+      );
+      if (set.size) {
+        paperScalpCryptoSymbols = { at: Date.now(), set };
+        return set;
+      }
+    } catch {
+      // следующий адрес
+    }
+  }
+  return paperScalpCryptoSymbols.set; // пусто — значит список монет ещё не получен, новых входов не будет
+}
 /** Ликвидные монеты: оборот фьючерса Binance за 24 ч ≥ порога. При ошибке — прошлый список (до 6 часов). */
 async function loadPaperScalpUniverse(): Promise<string[]> {
+  const crypto = await loadPaperScalpCryptoSymbols();
+  if (!crypto.size) return Date.now() - paperScalpUniverseAt < 6 * 3_600_000 ? paperScalpUniverse : [];
   for (const url of ['https://fapi.binance.com/fapi/v1/ticker/24hr', 'https://fapi1.binance.com/fapi/v1/ticker/24hr']) {
     try {
       const res = await fetchWithTimeout(url, 8000);
@@ -4361,7 +4387,13 @@ async function loadPaperScalpUniverse(): Promise<string[]> {
           const sym = String(t.symbol || '');
           if (!sym.endsWith('USDT')) return false;
           const base = sym.slice(0, -4);
-          return !!base && !EXCLUDED_BASE_ASSETS.has(base) && (parseFloat(t.quoteVolume) || 0) >= PAPER_SCALP_RULES.minTurnoverUsd;
+          return (
+            !!base &&
+            crypto.has(sym) &&
+            !EXCLUDED_BASE_ASSETS.has(base) &&
+            !PAPER_SCALP_RULES.excludeBases.includes(base) &&
+            (parseFloat(t.quoteVolume) || 0) >= PAPER_SCALP_RULES.minTurnoverUsd
+          );
         })
         .sort((a: any, b: any) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))
         .map((t: any) => `${String(t.symbol).slice(0, -4)}/USDT:USDT`);
