@@ -13,6 +13,7 @@ import {
   FolderClock,
   AlignLeft,
   Lock,
+  FlaskConical,
   Layers,
   ChevronRight,
   ChevronLeft,
@@ -38,6 +39,7 @@ import {
 } from '../types/frequi';
 import { CandleChart, TradeLevelUpdatePayload, QuickOrderFromChartPayload, ReversalChartMarker } from './CandleChart';
 import ReversalHistoryPanel from './ReversalHistoryPanel';
+import PaperScalpPanel from './PaperScalpPanel';
 import TrendRegimeBadge from './TrendRegimeBadge';
 import { ProfitPill } from './ProfitPill';
 
@@ -186,7 +188,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
   };
 
   const [leftTab, setLeftTab] = useState<
-    'pairs' | 'info' | 'perf' | 'balance' | 'daily' | 'pairlist' | 'locks'
+    'pairs' | 'info' | 'perf' | 'balance' | 'daily' | 'pairlist' | 'locks' | 'paper'
   >('pairs');
   const [pairFilter, setPairFilter] = useState('');
   const [isMultiPaneCoinsOpen, setIsMultiPaneCoinsOpen] = useState(false);
@@ -1199,7 +1201,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
             =============================================================== */}
             {activeRightTab === 'bot' && (
               <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-                <div className="grid grid-cols-7 border-b border-[#2e343c] px-1 bg-[#191c22]">
+                <div className="grid grid-cols-8 border-b border-[#2e343c] px-1 bg-[#191c22]">
                   {[
                     { id: 'pairs', icon: List, title: 'Список монет' },
                     { id: 'info', icon: Info, title: 'Информация о боте' },
@@ -1208,6 +1210,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                     { id: 'daily', icon: FolderClock, title: 'Прибыль по дням' },
                     { id: 'pairlist', icon: AlignLeft, title: 'Белый и чёрный список' },
                     { id: 'locks', icon: Lock, title: 'Блокировки пар' },
+                    ...(isOwner ? [{ id: 'paper', icon: FlaskConical, title: 'Бумажный скальпинг 1H (проверка без ордеров)' }] : []),
                   ].map((tab) => {
                     const Icon = tab.icon;
                     const active = leftTab === tab.id;
@@ -1474,6 +1477,8 @@ export const TradeView: React.FC<TradeViewProps> = ({
                       <div className="text-[#8b949e]">{blacklist.join(', ') || 'Пусто'}</div>
                     </div>
                   )}
+
+                  {leftTab === 'paper' && <PaperScalpPanel authToken={authToken} />}
 
                   {leftTab === 'locks' && (
                     <div className="text-xs text-[#8b949e]">
