@@ -8,6 +8,8 @@
 //    монета не «сонная» (ход за 7 суток по тренду не в диапазоне −3%…+5%), сделка не против режима BTC;
 //    на 1H RSI(14) за 3 часа до сигнальной свечи был ≤ 45 (шорт: ≥ 55), а сигнальная свеча закрылась обратно
 //    за EMA20 → вход по открытию следующего часа;
+//    второй вход (с 04.12.2026) — Wyckoff spring/upthrust по тренду: диапазон последних 72 часов не шире 8 ATR,
+//    часовая свеча прокалывает его границу против тренда и закрывается обратно внутри, объём ≥ 1.5 среднего за 20 часов;
 //  • доливки 1 → +1 → +2 (размеры 1 и 2 от первой ноги): только когда цена прошла −2 / −4 ATR(1H) от входа
 //    И часовая свеча выбила минимум последних 24 часов (шорт: максимум), но закрылась обратно (вынос стопов);
 //  • выход: трейлинг — с +1 ATR от средней цены стоп идёт за ценой на 0.5 ATR; фиксированного тейка нет;
@@ -32,6 +34,9 @@ export const PAPER_SCALP_RULES = {
   shockAtr: 3,
   horizonBars: 168,
   maxPerSide: 8,
+  springLookback: 72,
+  springRangeAtr: 8,
+  springVolX: 1.5,
   costPerSide: 0.0007,
   unitNotionalUsd: 250, // для пересчёта в $: 10$ маржи × плечо 25
 };
@@ -54,6 +59,7 @@ export interface Bar1h {
   high: number;
   low: number;
   close: number;
+  volume?: number;
 }
 
 export interface PaperLeg {
@@ -82,6 +88,7 @@ export interface PaperScalpPosition {
   v?: number; // версия правил (нет — версия 1)
   trail_on?: boolean; // трейлинг включён
   ext?: number; // лучшая цена с момента включения трейлинга
+  entry_type?: 'pullback' | 'spring'; // каким сигналом открыта
   ret?: number; // итог в долях номинала первой ноги, после издержек
   note?: string;
 }
@@ -129,7 +136,7 @@ export function evaluatePaperScalpSignal(
   regimeDir: number,
   coinOk: boolean,
   btcDir: number
-): { dir: 1 | -1; atr: number; signalTs: number; reason: string } | null {
+): { dir: 1 | -1; atr: number; signalTs: number; reason: string; entryType: 'pullback' | 'spring' } | null {
   if (!regimeDir || !coinOk || closed.length < 200) return null;
   const closes = closed.map((c) => c.close);
   const e20 = ema(closes, 20);
@@ -147,18 +154,44 @@ export function evaluatePaperScalpSignal(
   }
   const reclaim =
     d > 0 ? closes[i] > e20[i] && closes[i - 1] <= e20[i - 1] : closes[i] < e20[i] && closes[i - 1] >= e20[i - 1];
-  if (!dipped || !reclaim || !(atr[i] > 0)) return null;
+  if (!(atr[i] > 0)) return null;
+  if (!dipped || !reclaim) {
+    // второй вход: Wyckoff spring (лонг) / upthrust (шорт) по тренду
+    const a = atr[i];
+    let volSum = 0;
+    for (let j = i - 19; j <= i; j++) volSum += closed[j].volume || 0;
+    const volAvg = volSum / 20;
+    if (!(volAvg > 0) || (closed[i].volume || 0) < R.springVolX * volAvg) return null;
+    let hi = -Infinity;
+    let lo = Infinity;
+    for (let j = i - R.springLookback; j < i; j++) {
+      hi = Math.max(hi, closed[j].high);
+      lo = Math.min(lo, closed[j].low);
+    }
+    if (hi - lo > R.springRangeAtr * a) return null;
+    const bar = closed[i];
+    const ok = d > 0 ? bar.low < lo && bar.close > lo : bar.high > hi && bar.close < hi;
+    if (!ok) return null;
+    return {
+      dir: d as 1 | -1,
+      atr: a,
+      signalTs: bar.timestamp,
+      entryType: 'spring',
+      reason: `${d > 0 ? 'Spring: прокол минимума' : 'Upthrust: прокол максимума'} диапазона 72 ч (${((hi - lo) / a).toFixed(1)} ATR) и возврат внутрь, объём ×${((bar.volume || 0) / volAvg).toFixed(1)}, ход за 7 дней ${mom7.toFixed(1)}%`,
+    };
+  }
   return {
     dir: d as 1 | -1,
     atr: atr[i],
     signalTs: closed[i].timestamp,
+    entryType: 'pullback',
     reason: `RSI(1H) был ${d > 0 ? '≤' : '≥'} ${d > 0 ? R.rsiDip : 100 - R.rsiDip}, свеча закрылась ${d > 0 ? 'выше' : 'ниже'} EMA20, ход за 7 дней ${mom7.toFixed(1)}%`,
   };
 }
 
 export function openPaperScalpPosition(
   pair: string,
-  sig: { dir: 1 | -1; atr: number; signalTs: number; reason: string },
+  sig: { dir: 1 | -1; atr: number; signalTs: number; reason: string; entryType?: 'pullback' | 'spring' },
   entryBar: { timestamp: number; open: number }
 ): PaperScalpPosition {
   const R = PAPER_SCALP_RULES;
@@ -173,6 +206,7 @@ export function openPaperScalpPosition(
     tp: entryBar.open + sig.dir * R.trailStartAtr * sig.atr, // цена включения трейлинга
     v: 2,
     trail_on: false,
+    entry_type: sig.entryType || 'pullback',
     adds: 0,
     touched: -1,
     last_bar_ts: entryBar.timestamp - 3_600_000,
