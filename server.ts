@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import {
-  PAPER_SCALP_COINS,
   PAPER_SCALP_RULES,
   evaluatePaperScalpSignal,
   openPaperScalpPosition,
@@ -4342,11 +4341,41 @@ let reversalJournalResolving = false;
 /** Проставляет исход сигналам журнала, для которых уже прошли свечи 4H после сигнала. */
 // ============================================================================
 // БУМАЖНЫЙ СКАЛЬПИНГ 1H (src/bot/paperScalp.ts): раз в час, после закрытия свечи, ведём бумажные позиции
-// и ищем новые сигналы по 30 монетам. Ордера на биржу НЕ отправляются — только расчёт и журнал.
+// и ищем новые сигналы по всем USDT-фьючерсам с оборотом ≥ 100 млн $. Ордера на биржу НЕ отправляются — только расчёт и журнал.
 // ============================================================================
 let paperScalpRunning = false;
 let paperScalpLastHour = 0;
 const paperScalpStartedAt = Date.now();
+let paperScalpUniverse: string[] = [];
+let paperScalpUniverseAt = 0;
+/** Ликвидные монеты: оборот фьючерса Binance за 24 ч ≥ порога. При ошибке — прошлый список (до 6 часов). */
+async function loadPaperScalpUniverse(): Promise<string[]> {
+  for (const url of ['https://fapi.binance.com/fapi/v1/ticker/24hr', 'https://fapi1.binance.com/fapi/v1/ticker/24hr']) {
+    try {
+      const res = await fetchWithTimeout(url, 8000);
+      if (!res.ok) continue;
+      const tickers = await res.json();
+      if (!Array.isArray(tickers) || !tickers.length) continue;
+      const list = tickers
+        .filter((t: any) => {
+          const sym = String(t.symbol || '');
+          if (!sym.endsWith('USDT')) return false;
+          const base = sym.slice(0, -4);
+          return !!base && !EXCLUDED_BASE_ASSETS.has(base) && (parseFloat(t.quoteVolume) || 0) >= PAPER_SCALP_RULES.minTurnoverUsd;
+        })
+        .sort((a: any, b: any) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))
+        .map((t: any) => `${String(t.symbol).slice(0, -4)}/USDT:USDT`);
+      if (list.length) {
+        paperScalpUniverse = list;
+        paperScalpUniverseAt = Date.now();
+        return list;
+      }
+    } catch {
+      // следующий адрес
+    }
+  }
+  return Date.now() - paperScalpUniverseAt < 6 * 3_600_000 ? paperScalpUniverse : [];
+}
 async function runPaperScalpCycle(force = false): Promise<void> {
   const H = 3_600_000;
   const hourStart = Math.floor(Date.now() / H) * H;
@@ -4357,7 +4386,20 @@ async function runPaperScalpCycle(force = false): Promise<void> {
     const open = new Map<string, PaperScalpPosition>();
     for (const pos of sqliteDb.listPaperScalp('open', 1000) as PaperScalpPosition[]) open.set(pos.pair, pos);
     let checked = 0, failed = 0, opened = 0, closedNow = 0;
-    for (const pair of PAPER_SCALP_COINS) {
+    const universe = await loadPaperScalpUniverse();
+    const liquid = new Set(universe);
+    const pairs = [...new Set([...universe, ...open.keys()])]; // открытые позиции ведём, даже если оборот упал
+    // режим BTC — фильтр «не входить против BTC»
+    let btcDir = 0;
+    try {
+      const [{ candles: b4h }, { candles: b1d }] = await Promise.all([fetchRealCandles('BTC/USDT:USDT', '4h', 1000), fetchRealCandles('BTC/USDT:USDT', '1d', 400)]);
+      const br = assessMarketRegime(assessTimeframeTrend(b1d, '1D'), assessTimeframeTrend(b4h, '4H'));
+      btcDir = br.allow_entry && br.primary_side ? (br.primary_side === 'long' ? 1 : -1) : 0;
+    } catch {
+      // без режима BTC фильтр пропускает только монеты с нейтральным BTC — то есть всё; ошибку видно в логе по числу проверенных
+    }
+    const sideCount = (dir: number) => [...open.values()].filter((p) => p.v === 2 && p.dir === dir).length;
+    for (const pair of pairs) {
       try {
         const [{ candles: c1h }, { candles: c4h }, { candles: c1d }] = await Promise.all([
           fetchRealCandles(pair, '1h', 500),
@@ -4375,13 +4417,13 @@ async function runPaperScalpCycle(force = false): Promise<void> {
           for (let k = 1; k < closed.length; k++) {
             const bar = closed[k];
             if (bar.timestamp <= pos.last_bar_ts) continue;
-            const done = managePaperScalpBar(pos, bar, closed[k - 1].close);
+            const done = managePaperScalpBar(pos, bar, closed.slice(Math.max(0, k - PAPER_SCALP_RULES.sweepLookback), k));
             if (done) {
               closedNow++;
               appendLog(
                 'freqtrade.paper.scalp',
                 'INFO',
-                `📝 [Бумажный скальпинг] ${pair} ${pos.dir > 0 ? 'LONG' : 'SHORT'} закрыта (${pos.exit_reason === 'take_profit' ? 'тейк' : 'выход по времени'}): ${((pos.ret || 0) * 100).toFixed(2)}% от номинала, доливок ${pos.adds}`,
+                `📝 [Бумажный скальпинг] ${pair} ${pos.dir > 0 ? 'LONG' : 'SHORT'} закрыта (${({ take_profit: 'тейк', trailing: 'трейлинг', shock: 'защита от новостной свечи', time_exit: 'выход по времени' } as Record<string, string>)[pos.exit_reason || 'time_exit']}): ${((pos.ret || 0) * 100).toFixed(2)}% от номинала, доливок ${pos.adds}`,
                 { userId: 'owner' }
               );
               break;
@@ -4391,13 +4433,13 @@ async function runPaperScalpCycle(force = false): Promise<void> {
           if (pos.status === 'closed') { open.delete(pair); pos = undefined; }
         }
         // 2) нет позиции — проверяем сигнал на последней закрытой свече (вход по открытию текущего часа)
-        if (!pos && forming && closed.length >= 120) {
+        if (!pos && liquid.has(pair) && forming && closed.length >= 200) {
           const last = closed[closed.length - 1];
           const reg = assessMarketRegime(assessTimeframeTrend(c1d, '1D'), assessTimeframeTrend(c4h, '4H'));
           const regimeDir = reg.allow_entry && reg.primary_side ? (reg.primary_side === 'long' ? 1 : -1) : 0;
           const quality = assessCoinQuality(c4h);
-          const sig = evaluatePaperScalpSignal(closed.slice(-400), regimeDir, quality.ok);
-          if (sig && sig.signalTs === last.timestamp) {
+          const sig = evaluatePaperScalpSignal(closed.slice(-400), regimeDir, quality.ok, btcDir);
+          if (sig && sig.signalTs === last.timestamp && sideCount(sig.dir) < PAPER_SCALP_RULES.maxPerSide) {
             const np = openPaperScalpPosition(pair, sig, { timestamp: forming.timestamp, open: forming.open });
             np.id = sqliteDb.savePaperScalp(np);
             if (np.id) {
@@ -4406,7 +4448,7 @@ async function runPaperScalpCycle(force = false): Promise<void> {
               appendLog(
                 'freqtrade.paper.scalp',
                 'INFO',
-                `📝 [Бумажный скальпинг] ${pair} открыта ${np.dir > 0 ? 'LONG' : 'SHORT'} @ ${forming.open} (тейк ${np.tp.toPrecision(6)}, ATR ${np.atr.toPrecision(4)}): ${sig.reason}. Ордер на биржу не отправляется.`,
+                `📝 [Бумажный скальпинг] ${pair} открыта ${np.dir > 0 ? 'LONG' : 'SHORT'} @ ${forming.open} (трейлинг с ${np.tp.toPrecision(6)}, ATR ${np.atr.toPrecision(4)}): ${sig.reason}. Ордер на биржу не отправляется.`,
                 { userId: 'owner' }
               );
             }
@@ -4417,7 +4459,7 @@ async function runPaperScalpCycle(force = false): Promise<void> {
       }
     }
     paperScalpLastHour = hourStart;
-    console.info(`[paper-scalp] ${new Date(hourStart).toISOString().slice(0, 13)}h: проверено ${checked}/${PAPER_SCALP_COINS.length}, ошибок ${failed}, открыто ${opened}, закрыто ${closedNow}, открытых всего ${open.size}`);
+    console.info(`[paper-scalp] ${new Date(hourStart).toISOString().slice(0, 13)}h: ликвидных ${universe.length}, BTC ${btcDir}, проверено ${checked}/${pairs.length}, ошибок ${failed}, открыто ${opened}, закрыто ${closedNow}, открытых всего ${open.size}`);
   } finally {
     paperScalpRunning = false;
   }
@@ -6742,13 +6784,15 @@ async function startServer() {
         return { ...p, price: px, avg_entry: avg, units, floating: fl, floating_usd: fl * U };
       })
     );
-    const rets = closedRows.map((p) => p.ret || 0);
+    const closedV2 = closedRows.filter((p) => p.v === 2); // итоги — только по текущим правилам
+    const rets = closedV2.map((p) => p.ret || 0);
     const months = new Map<string, number>();
-    for (const p of closedRows) { const m = new Date(p.closed_ts || 0).toISOString().slice(0, 7); months.set(m, (months.get(m) || 0) + (p.ret || 0) * U); }
+    for (const p of closedV2) { const m = new Date(p.closed_ts || 0).toISOString().slice(0, 7); months.set(m, (months.get(m) || 0) + (p.ret || 0) * U); }
     res.json({
-      started_at: Math.min(paperScalpStartedAt, ...closedRows.map((p) => p.opened_ts), ...openRows.map((p) => p.opened_ts)),
+      started_at: Math.min(paperScalpStartedAt, ...closedV2.map((p) => p.opened_ts), ...openRows.filter((p) => p.v === 2).map((p) => p.opened_ts)),
       rules: PAPER_SCALP_RULES,
-      coins: PAPER_SCALP_COINS.length,
+      coins: paperScalpUniverse.length,
+      legacy_closed: closedRows.length - closedV2.length,
       unit_usd: U,
       open: openOut,
       closed: closedRows.slice(0, 200),
@@ -6757,7 +6801,7 @@ async function startServer() {
         wins: rets.filter((r) => r > 0).length,
         avg_ret: rets.length ? rets.reduce((a, b) => a + b, 0) / rets.length : 0,
         total_usd: rets.reduce((a, b) => a + b, 0) * U,
-        floating_usd: openOut.reduce((a, p) => a + p.floating_usd, 0),
+        floating_usd: openOut.filter((p) => p.v === 2).reduce((a, p) => a + p.floating_usd, 0),
         by_month: [...months.entries()].sort().map(([m, usd]) => ({ month: m, usd })),
       },
     });

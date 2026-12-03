@@ -12,6 +12,8 @@ type Pos = {
   tp: number;
   ret?: number;
   exit_reason?: string;
+  v?: number;
+  trail_on?: boolean;
   price?: number;
   avg_entry?: number;
   units?: number;
@@ -23,6 +25,7 @@ type Data = {
   started_at: number;
   coins: number;
   unit_usd: number;
+  legacy_closed?: number;
   open: Pos[];
   closed: Pos[];
   stats: { closed: number; wins: number; avg_ret: number; total_usd: number; floating_usd: number; by_month: Array<{ month: string; usd: number }> };
@@ -31,6 +34,7 @@ type Data = {
 const short = (p: string) => p.split('/')[0];
 const fmtPx = (x: number) => (x >= 100 ? x.toFixed(2) : x >= 1 ? x.toFixed(4) : x.toPrecision(5));
 const dt = (t?: number) => (t ? new Date(t).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—');
+const EXIT: Record<string, [string, string]> = { take_profit: ['тейк (правила v1)', ''], trailing: ['трейлинг', ''], shock: ['защита от новостной свечи', '⚡'], time_exit: ['выход по времени', '⏱'] };
 const usd = (x: number) => `${x >= 0 ? '+' : ''}${x.toFixed(2)}$`;
 
 export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
@@ -62,8 +66,11 @@ export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
       <div className="p-2.5 rounded bg-[#1e222d] border border-[#2a2e39] space-y-1">
         <div className="font-semibold text-white">Бумажный скальпинг 1H · проверка без ордеров</div>
         <div className="text-[10.5px] text-[#9ca3af]">
-          Вход на откате по тренду (RSI ≤ 35 → возврат за EMA20, режим 1D+4H), тейк +1.5 ATR, до 2 доливок после свечи разворота
-          (−2 и −4 ATR), выход через 5 суток. {data.coins} монет. Позиция = {data.unit_usd}$ номинала (10$ маржи × 25). Идёт с {dt(data.started_at)}.
+          Правила v2: все фьючерсы с оборотом ≥ 100 млн $ (сейчас {data.coins}). Вход на откате по тренду (RSI ≤ 45 → возврат за EMA20,
+          режим 1D+4H, фильтр монет, без «сонных» монет и без входов против BTC). Доливки 1 → +1 → +2 только на выносе минимума 24 ч
+          после −2 / −4 ATR. Выход трейлингом: с +1 ATR от средней, стоп в 0.5 ATR за ценой. После всех доливок свеча против нас ≥ 3 ATR —
+          закрытие. Максимум 7 суток, до 8 позиций в одну сторону. Позиция = {data.unit_usd}$ номинала (10$ маржи × 25). Идёт с {dt(data.started_at)}.
+          {data.legacy_closed ? ` Итоги считаются только по v2; закрытых по старым правилам: ${data.legacy_closed}.` : ''}
         </div>
       </div>
       <div className="grid grid-cols-2 gap-2">
@@ -87,14 +94,14 @@ export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
           <div className="text-[#6b7280] italic">Нет открытых бумажных позиций</div>
         ) : (
           <table className="w-full text-[10.5px] font-mono">
-            <thead className="text-[#9ca3af]"><tr><th className="text-left">Пара</th><th className="text-left">Сторона</th><th className="text-right">Средняя</th><th className="text-right">Тейк</th><th className="text-right">Долив.</th><th className="text-right">Сейчас</th></tr></thead>
+            <thead className="text-[#9ca3af]"><tr><th className="text-left">Пара</th><th className="text-left">Сторона</th><th className="text-right">Средняя</th><th className="text-right" title="До включения трейлинга — цена включения, после — текущий стоп">Трейлинг</th><th className="text-right">Долив.</th><th className="text-right">Сейчас</th></tr></thead>
             <tbody>
               {data.open.map((p) => (
                 <tr key={p.id} className="border-t border-[#242930]">
                   <td>{short(p.pair)}</td>
                   <td className={p.dir > 0 ? 'text-[#10b981]' : 'text-[#ef4444]'}>{p.dir > 0 ? 'LONG' : 'SHORT'}</td>
                   <td className="text-right">{fmtPx(p.avg_entry || p.legs[0].entry)}</td>
-                  <td className="text-right text-[#10b981]">{fmtPx(p.tp)}</td>
+                  <td className={`text-right ${p.trail_on ? 'text-[#10b981]' : 'text-[#9ca3af]'}`}>{p.v === 2 ? (p.trail_on ? '◆ ' : '') : 'v1 '}{fmtPx(p.tp)}</td>
                   <td className="text-right">{p.adds}</td>
                   <td className={`text-right ${(p.floating_usd || 0) >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]'}`}>{usd(p.floating_usd || 0)}</td>
                 </tr>
@@ -115,7 +122,7 @@ export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
                 <tr key={p.id} className="border-t border-[#242930]">
                   <td>{short(p.pair)}</td>
                   <td className={p.dir > 0 ? 'text-[#10b981]' : 'text-[#ef4444]'}>{p.dir > 0 ? 'LONG' : 'SHORT'}</td>
-                  <td title={p.exit_reason === 'take_profit' ? 'тейк' : 'выход по времени'}>{dt(p.closed_ts)} {p.exit_reason === 'take_profit' ? '' : '⏱'}</td>
+                  <td title={(EXIT[p.exit_reason || 'time_exit'] || EXIT.time_exit)[0]}>{dt(p.closed_ts)} {(EXIT[p.exit_reason || 'time_exit'] || EXIT.time_exit)[1]}</td>
                   <td className="text-right">{p.adds}</td>
                   <td className={`text-right ${(p.ret || 0) >= 0 ? 'text-[#10b981]' : 'text-[#ef4444]'}`}>{usd((p.ret || 0) * data.unit_usd)}</td>
                 </tr>
