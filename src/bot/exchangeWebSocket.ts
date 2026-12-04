@@ -1641,7 +1641,7 @@ export async function ensureBinancePrivateUserStream(
           if (Array.isArray(msg.a.B)) {
             // Считаем те же активы, что и REST (/fapi/v2/account totalWalletBalance): в режиме одного актива
             // это только USDT. Иначе USDC на счёте прибавлялся к балансу, и баланс «прыгал» между значениями.
-            const walletAssets = state.walletAssets && state.walletAssets.length > 0 ? state.walletAssets : ['USDT'];
+            const walletAssets = state.exchange === 'binance' ? ['USDT'] : state.walletAssets && state.walletAssets.length > 0 ? state.walletAssets : ['USDT'];
             const stableBals = msg.a.B.filter((b: any) => walletAssets.includes(b.a));
             if (stableBals.length > 0) {
               const totalWb = stableBals.reduce((sum: number, b: any) => sum + Number(b.wb || 0), 0);

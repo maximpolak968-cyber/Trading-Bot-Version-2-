@@ -2635,34 +2635,24 @@ export async function testExchangeConnection(
           const stableAssets = Array.isArray(json.assets)
             ? json.assets.filter((a: any) => a.asset === 'USDT' || a.asset === 'USDC')
             : [];
-          const usdtAsset = stableAssets.find((a: any) => a.asset === 'USDT') || stableAssets[0];
-          const walletBalance =
-            Number(json.totalWalletBalance || 0) > 0
-              ? Number(json.totalWalletBalance)
-              : stableAssets.reduce((s: number, a: any) => s + Number(a.walletBalance || 0), 0);
-          // Режим одного актива: totalWalletBalance = только USDT. Мультиактивный режим: сумма всех активов.
-          const usdtWalletOnly = Number(stableAssets.find((a: any) => a.asset === 'USDT')?.walletBalance || 0);
-          const binanceWalletAssets =
-            Number(json.totalWalletBalance || 0) > 0 &&
-            Math.abs(Number(json.totalWalletBalance) - usdtWalletOnly) < 0.01
-              ? ['USDT']
-              : ['USDT', 'USDC'];
-          const unrealizedPnl =
-            stableAssets.length > 0
-              ? stableAssets.reduce((s: number, a: any) => s + Number(a.unrealizedProfit || 0), 0)
-              : Number(json.totalUnrealizedProfit || 0);
+          // Баланс считаем ТОЛЬКО по USDT (бот торгует USDT-фьючерсами). totalWalletBalance / totalMarginBalance в мультиактивном
+          // режиме — сумма всех активов (USDC, BNB…), и баланс на сайте «прыгал» до ~12 тыс. при 6.6 тыс. USDT на бирже.
+          const usdtAsset = stableAssets.find((a: any) => a.asset === 'USDT');
+          const hasUsdtAsset = !!usdtAsset;
+          const walletBalance = hasUsdtAsset ? Number(usdtAsset.walletBalance || 0) : Number(json.totalWalletBalance || 0);
+          const binanceWalletAssets = ['USDT'];
+          const unrealizedPnl = hasUsdtAsset ? Number(usdtAsset.unrealizedProfit || 0) : Number(json.totalUnrealizedProfit || 0);
           const marginBalance =
-            Number(json.totalMarginBalance || 0) > 0
-              ? Number(json.totalMarginBalance)
+            hasUsdtAsset && Number(usdtAsset.marginBalance || 0) > 0
+              ? Number(usdtAsset.marginBalance)
               : walletBalance + unrealizedPnl;
           const availableBalance =
-            Number(json.availableBalance || 0) > 0
+            hasUsdtAsset && Number(usdtAsset.availableBalance || 0) > 0
+              ? Number(usdtAsset.availableBalance)
+              : Number(json.availableBalance || 0) > 0 && !hasUsdtAsset
               ? Number(json.availableBalance)
-              : stableAssets.reduce((s: number, a: any) => s + Number(a.availableBalance || 0), 0) || walletBalance;
-          let usedMargin =
-            Number(json.totalInitialMargin || 0) > 0
-              ? Number(json.totalInitialMargin)
-              : stableAssets.reduce((s: number, a: any) => s + Number(a.initialMargin || 0), 0);
+              : walletBalance;
+          let usedMargin = hasUsdtAsset ? Number(usdtAsset.initialMargin || 0) : Number(json.totalInitialMargin || 0);
 
           // Кэшируем открытые позиции (USDT и USDC) прямо из /fapi/v2/account / v2/account.status только если все ненулевые позиции содержат entryPrice
           const parsedPositions: ExchangePositionItem[] = [];
