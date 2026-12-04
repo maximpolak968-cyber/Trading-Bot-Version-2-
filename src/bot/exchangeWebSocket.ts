@@ -1990,24 +1990,29 @@ export function ensureBybitPrivateUserStream(
             const sumWallet = stableCoins.reduce((s: number, c: any) => s + Number(c.walletBalance || 0), 0);
             const sumUpl = stableCoins.reduce((s: number, c: any) => s + Number(c.unrealisedPnl || 0), 0);
             const sumIm = stableCoins.reduce((s: number, c: any) => s + Number(c.totalPositionIM || 0), 0);
-            const walletBal = Number(
-              acc.totalWalletBalance || sumWallet || usdt?.walletBalance || state.walletBalanceUsdt
-            );
-            const unrealized = Number(
-              acc.totalPerpUPL ?? (stableCoins.length > 0 ? sumUpl : state.unrealizedPnlUsdt)
-            );
-            const equity = Number(acc.totalEquity || walletBal + unrealized);
+            // Только USDT, как и в REST: суммы единого аккаунта включают все монеты (USDC, BTC, ETH…)
+            const numv = (v: any) => (v === undefined || v === null || String(v).trim() === '' ? NaN : Number(v));
+            const usdtOnly = !!usdt && Number.isFinite(numv(usdt.walletBalance));
+            const walletBal = usdtOnly
+              ? numv(usdt.walletBalance)
+              : Number(acc.totalWalletBalance || sumWallet || state.walletBalanceUsdt);
+            const unrealized = usdtOnly
+              ? Number(numv(usdt.unrealisedPnl) || 0)
+              : Number(acc.totalPerpUPL ?? (stableCoins.length > 0 ? sumUpl : state.unrealizedPnlUsdt));
+            const equity = usdtOnly ? Number(numv(usdt.equity) || walletBal + unrealized) : Number(acc.totalEquity || walletBal + unrealized);
             const posMarginSum = Number(
               state.positions.reduce((s, p) => s + Number(p.margin_usdt || 0), 0).toFixed(2)
             );
-            const rawUsedMargin = Number(acc.totalInitialMargin || sumIm || usdt?.totalPositionIM || 0);
+            const rawUsedMargin = usdtOnly
+              ? Number(numv(usdt.totalPositionIM) || 0) + Number(numv(usdt.totalOrderIM) || 0)
+              : Number(acc.totalInitialMargin || sumIm || 0);
             const usedMargin = sanitizeWalletUsedMarginUsdt(
               rawUsedMargin,
               walletBal,
               posMarginSum,
               state.positions.length
             );
-            const rawAvail = Number(acc.totalAvailableBalance || usdt?.availableToWithdraw || 0);
+            const rawAvail = usdtOnly ? 0 : Number(acc.totalAvailableBalance || 0);
             const avail =
               rawAvail > 0 && rawAvail <= walletBal - usedMargin + 0.5
                 ? rawAvail
