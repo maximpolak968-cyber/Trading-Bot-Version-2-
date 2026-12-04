@@ -59,6 +59,7 @@ import {
   fetchExchangeClosedPnl,
   fetchBinanceFills,
   fetchBinanceAccountAssetsRaw,
+  getExchangeMinOrderNotionalUsdt,
   ensureExchangeHedgeMode,
   isPairTradableOnExchange,
   isBinanceHostRateLimited,
@@ -3022,6 +3023,16 @@ function resolveExchangeAccountRecord(
   return exchangeAccountsStore.find((a) => a.id === accOrId);
 }
 
+/**
+ * Нижняя граница ставки (маржи) в расчётах. Раньше везде стоял минимум 5$, и на счёте 100$ одна нога была 5% счёта
+ * вместо 0,5%. Теперь ставка — всегда 0,5% от баланса аккаунта, а настоящий минимум задаёт биржа: ордер доводится
+ * до минимального объёма монеты, а монеты, где этот минимум слишком велик для счёта, бот для этого счёта пропускает.
+ */
+const MIN_STAKE_FLOOR_USDT = 0.2;
+const smallAccountSkipLogAt = new Map<string, number>();
+/** Насколько можно поднять ногу до минимума биржи: не больше 1% счёта на одну ногу (при задуманных 0,25–0,5%) */
+const MAX_LEG_MARGIN_PCT_FOR_EXCHANGE_MIN = 1.0;
+
 function getTargetAccountIdForRecord(acc: ExchangeAccountRecord): string {
   if ((acc.user_id || 'owner') !== 'owner') {
     return acc.id;
@@ -3290,7 +3301,7 @@ async function enrichImportedPositionMtfLevelsAsync(
         const dcaLvl = { source: '', strength_score: 0, second_price: atrDca.l2 };
         const l1Price = roundPrice(atrDca.l1);
         const lev = Math.max(1, liveTrade.leverage || 25);
-        const baseStake = Math.max(5, liveTrade.initial_stake || liveTrade.stake_amount || 5);
+        const baseStake = Math.max(MIN_STAKE_FLOOR_USDT, liveTrade.initial_stake || liveTrade.stake_amount || MIN_STAKE_FLOOR_USDT);
         const computedDcaLevels: PlannedDcaLevel[] = [];
         if (l1Price > 0) {
           computedDcaLevels.push({
@@ -4357,7 +4368,7 @@ async function rebuildAtrDcaPlan(trade: FreqtradeTrade): Promise<boolean> {
   const lvls = computeAtrDcaLevels(trade.open_rate, trade.is_short, closedCandlesAtr(c4h));
   if (!(lvls.l1 > 0)) return false;
   const lev = Math.max(1, trade.leverage || 25);
-  const baseStake = Math.max(5, trade.initial_stake || trade.stake_amount || 5);
+  const baseStake = Math.max(MIN_STAKE_FLOOR_USDT, trade.initial_stake || trade.stake_amount || MIN_STAKE_FLOOR_USDT);
   const mk = (step: number, price: number, stakeMult: number, atrMult: number): PlannedDcaLevel => {
     const st = Number((baseStake * stakeMult).toFixed(2));
     return {
@@ -4899,7 +4910,7 @@ async function runScalpBotCycle(waitForActive = false) {
               ? trade.whipsaw_stop_price
               : roundPrice(rehedgePrice * (trade.is_short ? 0.996 : 1.004));
           const rehedgeStake = Math.max(
-            botConfig.min_stake_amount || 5,
+            MIN_STAKE_FLOOR_USDT,
             Number((trade.stake_amount * 0.5).toFixed(2))
           );
           if (!trade.campaign_id) {
@@ -5794,7 +5805,7 @@ async function runScalpBotCycle(waitForActive = false) {
                   usedMarginUsdt: usedMargin,
                   otherActiveCoinsCount,
                   maxPairMarginPct: botConfig.max_pair_margin_pct || 20,
-                  minStakeUsdt: botConfig.min_stake_amount || 5,
+                  minStakeUsdt: MIN_STAKE_FLOOR_USDT,
                 });
 
                 if (dcaSizing.addStake > 0 && dcaSizing.addAmount > 0) {
@@ -6209,6 +6220,26 @@ async function runScalpBotCycle(waitForActive = false) {
 
         if (!hedgeEval.should_open_hedge) continue;
 
+        // Маленький счёт: минимальный ордер биржи по этой монете не должен раздувать ногу больше 1% счёта
+        const accLev = acc.max_leverage || botConfig.leverage || 25;
+        const insuranceMargin = Math.max(MIN_STAKE_FLOOR_USDT, accDeposit * 0.005) * 0.5;
+        const minNotionalUsdt = await getExchangeMinOrderNotionalUsdt(acc.exchange, pair, livePrice, acc.is_testnet);
+        const minMarginUsdt = minNotionalUsdt / accLev;
+        const maxLegMargin = Math.max(insuranceMargin, (accDeposit * MAX_LEG_MARGIN_PCT_FOR_EXCHANGE_MIN) / 100);
+        if (minMarginUsdt > maxLegMargin) {
+          const skipKey = `${acc.id}:${pair}`;
+          if (Date.now() - (smallAccountSkipLogAt.get(skipKey) || 0) > 6 * 3_600_000) {
+            smallAccountSkipLogAt.set(skipKey, Date.now());
+            appendLog(
+              'freqtrade.bot.entry',
+              'INFO',
+              `ℹ️ [${pair}] (${acc.name}) пропущено: минимальный ордер биржи ${minNotionalUsdt.toFixed(2)}$ (маржа ${minMarginUsdt.toFixed(2)}$) больше 1% счёта ${accDeposit.toFixed(2)}$ — для маленького счёта монета слишком «крупная».`,
+              { userId: acc.user_id || 'owner' }
+            );
+          }
+          continue;
+        }
+
         try {
           await openHedgeCampaign(pair, livePrice, mtf, c4h, c1d, {
             accountId: acc.id,
@@ -6336,7 +6367,7 @@ async function openHedgeCampaign(
   const basePrimaryStake =
     customOpts?.stake && customOpts.stake > 0
       ? customOpts.stake
-      : Math.max(botConfig.min_stake_amount || 5, Number((accEquity * 0.005).toFixed(2)));
+      : Math.max(MIN_STAKE_FLOOR_USDT, Number((accEquity * 0.005).toFixed(2)));
   const halfInsuranceStake = Number((basePrimaryStake * 0.5).toFixed(2));
   const longStake = longRole === 'primary' ? basePrimaryStake : halfInsuranceStake;
   const shortStake = shortRole === 'primary' ? basePrimaryStake : halfInsuranceStake;
@@ -6470,12 +6501,9 @@ async function createScalpBotPosition(
 
     const { compoundedBalance: totalDeposit } = getCompoundedAccountBalance(targetExchangeAcc.id);
     // Dynamic compounded stake: strictly 0.5% of THIS account's own wallet equity
-    const dynamicStake = Math.max(
-      botConfig.min_stake_amount || 5,
-      Number((totalDeposit * 0.005).toFixed(2))
-    );
+    const dynamicStake = Math.max(MIN_STAKE_FLOOR_USDT, Number((totalDeposit * 0.005).toFixed(2)));
 
-    const stake =
+    let stake =
       customOpts?.stake && customOpts.stake > 0 ? customOpts.stake : dynamicStake;
     const leverage =
       customOpts?.leverage && customOpts.leverage >= 1
@@ -6509,6 +6537,11 @@ async function createScalpBotPosition(
     if (primaryOrderRes?.success && !primaryOrderRes.is_simulated_test) {
       if (primaryOrderRes.qty > 0) amount = primaryOrderRes.qty;
       if (primaryOrderRes.price > 0) entryRate = roundPrice(primaryOrderRes.price);
+      // биржа могла поднять количество до своего минимума — ставка на сайте должна быть настоящей
+      const filledStake = (amount * entryRate) / Math.max(1, leverage);
+      if (filledStake > 0 && Math.abs(filledStake - stake) / Math.max(stake, 1e-9) > 0.05) {
+        stake = Number(filledStake.toFixed(2));
+      }
     }
 
     const [base, quote] = cleanPair.split(':')[0].split('/');
