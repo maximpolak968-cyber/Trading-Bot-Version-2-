@@ -343,8 +343,41 @@ export interface PlotConfig {
   showVolumeProfile?: boolean;
   showRsi?: boolean;
   showMacd?: boolean;
+  showAtr?: boolean;
+  /** Логарифмическая шкала цены */
+  logScale?: boolean;
+  /** Доля высоты графика под нижние панели (RSI / MACD / ATR), 0.1–0.65 */
+  subPaneRatio?: number;
+  /** Периоды индикаторов (что не задано — по умолчанию) */
+  indicatorParams?: Partial<IndicatorParams>;
   showQuickOrderButtons?: boolean;
 }
+
+export interface IndicatorParams {
+  emaFast: number;
+  emaSlow: number;
+  smaLong: number;
+  bbLen: number;
+  bbMult: number;
+  rsiLen: number;
+  macdFast: number;
+  macdSlow: number;
+  macdSignal: number;
+  atrLen: number;
+}
+
+export const DEFAULT_INDICATOR_PARAMS: IndicatorParams = {
+  emaFast: 20,
+  emaSlow: 50,
+  smaLong: 200,
+  bbLen: 20,
+  bbMult: 2,
+  rsiLen: 14,
+  macdFast: 12,
+  macdSlow: 26,
+  macdSignal: 9,
+  atrLen: 14,
+};
 
 export function fmtComma(val: number, maxDecimals = 3, minDecimals = 0): string {
   if (!Number.isFinite(val)) return '0';

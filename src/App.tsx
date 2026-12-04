@@ -158,7 +158,8 @@ export default function App() {
   const [statusNotification, setStatusNotification] = useState<string | null>(null);
 
   // Plot Config with TradingView indicators & quick order buttons
-  const [plotConfig, setPlotConfig] = useState<PlotConfig>({
+  const [plotConfig, setPlotConfig] = useState<PlotConfig>(() => {
+    const defaults: PlotConfig = {
     showCandles: true,
     showVolume: true,
     showEntry: true,
@@ -175,7 +176,23 @@ export default function App() {
     showRsi: false,
     showMacd: false,
     showQuickOrderButtons: true,
+    };
+    // Индикаторы, их периоды, лог-шкала и высота нижних панелей сохраняются между перезагрузками
+    try {
+      const saved = JSON.parse(localStorage.getItem('scalpbot_plot_config') || 'null');
+      if (saved && typeof saved === 'object') return { ...defaults, ...saved };
+    } catch {
+      // повреждённые настройки — берём по умолчанию
+    }
+    return defaults;
   });
+  useEffect(() => {
+    try {
+      localStorage.setItem('scalpbot_plot_config', JSON.stringify(plotConfig));
+    } catch {
+      // нет доступа к хранилищу — просто не сохраняем
+    }
+  }, [plotConfig]);
 
   const candleAbortRef = useRef<AbortController | null>(null);
 

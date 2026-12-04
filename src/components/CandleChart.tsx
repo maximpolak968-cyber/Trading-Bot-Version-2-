@@ -41,6 +41,8 @@ import {
   ChartDrawingObject,
   ChartDrawingPoint,
   DrawingToolType,
+  IndicatorParams,
+  DEFAULT_INDICATOR_PARAMS,
   parseDataframeToCandles,
   fmtComma,
 } from '../types/frequi';
@@ -242,125 +244,128 @@ interface ComputedIndicatorSeries {
   macdLine: (number | null)[];
   macdSignal: (number | null)[];
   macdHist: (number | null)[];
+  atr: (number | null)[];
 }
 
-function computeIndicators(candles: ParsedCandle[]): ComputedIndicatorSeries {
+function computeIndicators(candles: ParsedCandle[], p: IndicatorParams): ComputedIndicatorSeries {
   const n = candles.length;
-  const ema20: (number | null)[] = new Array(n).fill(null);
-  const ema50: (number | null)[] = new Array(n).fill(null);
-  const sma200: (number | null)[] = new Array(n).fill(null);
-  const bbUpper: (number | null)[] = new Array(n).fill(null);
-  const bbMid: (number | null)[] = new Array(n).fill(null);
-  const bbLower: (number | null)[] = new Array(n).fill(null);
-  const vwap: (number | null)[] = new Array(n).fill(null);
-  const rsi14: (number | null)[] = new Array(n).fill(null);
-  const macdLine: (number | null)[] = new Array(n).fill(null);
-  const macdSignal: (number | null)[] = new Array(n).fill(null);
-  const macdHist: (number | null)[] = new Array(n).fill(null);
+  const empty = () => new Array<number | null>(n).fill(null);
+  const len = (v: number, min = 1) => Math.max(min, Math.round(Number.isFinite(v) ? v : min));
+  const closes = candles.map((c) => c.close);
+  const emaOf = (src: (number | null)[], period: number, startAt = 0) => {
+    const out = empty();
+    const k = 2 / (period + 1);
+    let prev: number | null = null;
+    for (let i = startAt; i < n; i++) {
+      const v = src[i];
+      if (v === null || v === undefined) continue;
+      prev = prev === null ? v : v * k + prev * (1 - k);
+      if (i >= startAt + period - 1) out[i] = prev;
+    }
+    return out;
+  };
+  const smaOf = (period: number) => {
+    const out = empty();
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      sum += closes[i];
+      if (i >= period) sum -= closes[i - period];
+      if (i >= period - 1) out[i] = sum / period;
+    }
+    return out;
+  };
 
-  if (n === 0) {
-    return { ema20, ema50, sma200, bbUpper, bbMid, bbLower, vwap, rsi14, macdLine, macdSignal, macdHist };
+  const ema20 = emaOf(closes, len(p.emaFast));
+  const ema50 = emaOf(closes, len(p.emaSlow));
+  const sma200 = smaOf(len(p.smaLong));
+
+  // Bollinger
+  const bbN = len(p.bbLen, 2);
+  const bbK = Number.isFinite(p.bbMult) && p.bbMult > 0 ? p.bbMult : 2;
+  const bbMid = smaOf(bbN);
+  const bbUpper = empty();
+  const bbLower = empty();
+  for (let i = bbN - 1; i < n; i++) {
+    const mean = bbMid[i]!;
+    let variance = 0;
+    for (let j = i - bbN + 1; j <= i; j++) variance += (closes[j] - mean) ** 2;
+    const std = Math.sqrt(variance / bbN);
+    bbUpper[i] = mean + bbK * std;
+    bbLower[i] = mean - bbK * std;
   }
 
-  const k20 = 2 / (20 + 1);
-  const k50 = 2 / (50 + 1);
-  const k12 = 2 / (12 + 1);
-  const k26 = 2 / (26 + 1);
-  const k9 = 2 / (9 + 1);
-
-  let prevEma20 = candles[0].close;
-  let prevEma50 = candles[0].close;
-  let prevEma12 = candles[0].close;
-  let prevEma26 = candles[0].close;
-  let prevSignal = 0;
-
+  // VWAP с привязкой к суткам
+  const vwap = empty();
   let cumPV = 0;
   let cumVol = 0;
   let currentDay = -1;
-
-  let avgGain = 0;
-  let avgLoss = 0;
-
   for (let i = 0; i < n; i++) {
     const c = candles[i];
-    const close = c.close;
-
-    // EMA 20 & EMA 50
-    prevEma20 = i === 0 ? close : close * k20 + prevEma20 * (1 - k20);
-    prevEma50 = i === 0 ? close : close * k50 + prevEma50 * (1 - k50);
-    if (i >= 5) ema20[i] = prevEma20;
-    if (i >= 15) ema50[i] = prevEma50;
-
-    // EMA 12 & 26 for MACD
-    prevEma12 = i === 0 ? close : close * k12 + prevEma12 * (1 - k12);
-    prevEma26 = i === 0 ? close : close * k26 + prevEma26 * (1 - k26);
-    if (i >= 25) {
-      const m = prevEma12 - prevEma26;
-      macdLine[i] = m;
-      prevSignal = i === 25 ? m : m * k9 + prevSignal * (1 - k9);
-      macdSignal[i] = prevSignal;
-      macdHist[i] = m - prevSignal;
-    }
-
-    // SMA 200
-    if (i >= 199) {
-      let sum200 = 0;
-      for (let j = i - 199; j <= i; j++) sum200 += candles[j].close;
-      sma200[i] = sum200 / 200;
-    }
-
-    // Bollinger Bands (20, 2)
-    if (i >= 19) {
-      let sum20 = 0;
-      for (let j = i - 19; j <= i; j++) sum20 += candles[j].close;
-      const mean = sum20 / 20;
-      let variance = 0;
-      for (let j = i - 19; j <= i; j++) {
-        const d = candles[j].close - mean;
-        variance += d * d;
-      }
-      const std = Math.sqrt(variance / 20);
-      bbMid[i] = mean;
-      bbUpper[i] = mean + 2 * std;
-      bbLower[i] = mean - 2 * std;
-    }
-
-    // Daily anchored VWAP
     const dayKey = Math.floor(c.timestamp / 86_400_000);
     if (dayKey !== currentDay) {
       currentDay = dayKey;
       cumPV = 0;
       cumVol = 0;
     }
-    const typicalPrice = (c.high + c.low + c.close) / 3;
-    cumPV += typicalPrice * c.volume;
+    cumPV += ((c.high + c.low + c.close) / 3) * c.volume;
     cumVol += c.volume;
-    vwap[i] = cumVol > 0 ? cumPV / cumVol : close;
+    vwap[i] = cumVol > 0 ? cumPV / cumVol : c.close;
+  }
 
-    // RSI 14
-    if (i > 0) {
-      const diff = close - candles[i - 1].close;
-      const gain = diff > 0 ? diff : 0;
-      const loss = diff < 0 ? -diff : 0;
-      if (i <= 14) {
-        avgGain += gain / 14;
-        avgLoss += loss / 14;
-        if (i === 14) {
-          const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
-          rsi14[i] = 100 - 100 / (1 + rs);
-        }
-      } else {
-        avgGain = (avgGain * 13 + gain) / 14;
-        avgLoss = (avgLoss * 13 + loss) / 14;
-        const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
-        rsi14[i] = 100 - 100 / (1 + rs);
+  // RSI (Уайлдер)
+  const rsiN = len(p.rsiLen, 2);
+  const rsi14 = empty();
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 1; i < n; i++) {
+    const diff = closes[i] - closes[i - 1];
+    const gain = diff > 0 ? diff : 0;
+    const loss = diff < 0 ? -diff : 0;
+    if (i <= rsiN) {
+      avgGain += gain / rsiN;
+      avgLoss += loss / rsiN;
+      if (i < rsiN) continue;
+    } else {
+      avgGain = (avgGain * (rsiN - 1) + gain) / rsiN;
+      avgLoss = (avgLoss * (rsiN - 1) + loss) / rsiN;
+    }
+    rsi14[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+  }
+
+  // MACD
+  const fastN = len(p.macdFast);
+  const slowN = Math.max(fastN + 1, len(p.macdSlow));
+  const sigN = len(p.macdSignal);
+  const ef = emaOf(closes, fastN);
+  const es = emaOf(closes, slowN);
+  const macdLine = empty();
+  for (let i = 0; i < n; i++) if (ef[i] !== null && es[i] !== null) macdLine[i] = ef[i]! - es[i]!;
+  const macdSignal = emaOf(macdLine, sigN, slowN - 1);
+  const macdHist = empty();
+  for (let i = 0; i < n; i++) if (macdLine[i] !== null && macdSignal[i] !== null) macdHist[i] = macdLine[i]! - macdSignal[i]!;
+
+  // ATR (Уайлдер)
+  const atrN = len(p.atrLen);
+  const atr = empty();
+  let atrPrev = 0;
+  let trSum = 0;
+  for (let i = 0; i < n; i++) {
+    const c = candles[i];
+    const tr = i === 0 ? c.high - c.low : Math.max(c.high - c.low, Math.abs(c.high - closes[i - 1]), Math.abs(c.low - closes[i - 1]));
+    if (i < atrN) {
+      trSum += tr;
+      if (i === atrN - 1) {
+        atrPrev = trSum / atrN;
+        atr[i] = atrPrev;
       }
+    } else {
+      atrPrev = (atrPrev * (atrN - 1) + tr) / atrN;
+      atr[i] = atrPrev;
     }
   }
 
-  return { ema20, ema50, sma200, bbUpper, bbMid, bbLower, vwap, rsi14, macdLine, macdSignal, macdHist };
+  return { ema20, ema50, sma200, bbUpper, bbMid, bbLower, vwap, rsi14, macdLine, macdSignal, macdHist, atr };
 }
-
 
 // Draw a TradingView / Bybit horizontal level line with optional [×] delete button on badge
 function drawHorizontalLevel(
@@ -584,7 +589,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
 
   // Dragging state (pan, priceAxis, slider, level, or drawing node)
   const [dragMode, setDragMode] = useState<
-    'none' | 'pan' | 'priceAxis' | 'slider' | 'level' | 'drawingPoint'
+    'none' | 'pan' | 'priceAxis' | 'slider' | 'level' | 'drawingPoint' | 'subDivider'
   >('none');
   const [draggingLevel, setDraggingLevel] = useState<{
     target: DraggableLevelTarget;
@@ -598,7 +603,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
 
   // Synchronous refs so fast mousemove -> mouseup never sees stale React closures
   const dragModeRef = useRef<
-    'none' | 'pan' | 'priceAxis' | 'slider' | 'level' | 'drawingPoint'
+    'none' | 'pan' | 'priceAxis' | 'slider' | 'level' | 'drawingPoint' | 'subDivider'
   >('none');
   const dragStartRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const draggingLevelRef = useRef<{
@@ -768,7 +773,11 @@ export const CandleChart: React.FC<CandleChartProps> = ({
   }, [mergedCandles, plotConfig.heikinAshi]);
 
   // Full indicator calculations across all loaded candles
-  const indicators = useMemo(() => computeIndicators(processedCandles), [processedCandles]);
+  const indParams = useMemo<IndicatorParams>(
+    () => ({ ...DEFAULT_INDICATOR_PARAMS, ...(plotConfig.indicatorParams || {}) }),
+    [plotConfig.indicatorParams]
+  );
+  const indicators = useMemo(() => computeIndicators(processedCandles, indParams), [processedCandles, indParams]);
 
   // Visible slice supporting future empty slots on the right when zoomEndPct > 100 (TradingView style)
   const visibleSlice = useMemo(() => {
@@ -796,7 +805,14 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     return reversalMarkers.find((m) => m.timestamp === candle.timestamp) || null;
   }, [hoverIndex, reversalMarkers, visibleSlice]);
 
-  const hasSubOscillator = Boolean(plotConfig.showRsi || plotConfig.showMacd);
+  const oscPanes = useMemo(
+    () =>
+      (['rsi', 'macd', 'atr'] as const).filter((k) =>
+        k === 'rsi' ? plotConfig.showRsi : k === 'macd' ? plotConfig.showMacd : plotConfig.showAtr
+      ),
+    [plotConfig.showRsi, plotConfig.showMacd, plotConfig.showAtr]
+  );
+  const hasSubOscillator = oscPanes.length > 0;
 
   // Price & time mapping helper shared between rendering and mouse drag events
   const chartGeometry = useMemo(() => {
@@ -811,9 +827,13 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     const plotTop = topMargin;
     const fullPlotBottom = Math.max(plotTop + 160, height - bottomTimeAxisHeight);
 
-    // Reserve lower 24% of canvas if RSI or MACD oscillator sub-pane is enabled
+    // Нижние панели (RSI / MACD / ATR): общая доля высоты меняется перетаскиванием границы
+    const subRatio = Math.max(
+      0.1,
+      Math.min(0.65, plotConfig.subPaneRatio ?? Math.min(0.5, 0.22 + 0.1 * (oscPanes.length - 1)))
+    );
     const subPaneHeight = hasSubOscillator
-      ? Math.max(85, Math.floor((fullPlotBottom - plotTop) * 0.24))
+      ? Math.max(60 * oscPanes.length, Math.floor((fullPlotBottom - plotTop) * subRatio))
       : 0;
     const plotBottom = fullPlotBottom - subPaneHeight;
     const plotHeight = plotBottom - plotTop;
@@ -872,10 +892,16 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     const paddedMax = midPrice + halfSpan * 0.9;
     const paddedRange = Math.max(1e-8, paddedMax - paddedMin);
 
-    const priceToY = (p: number) =>
-      plotTop + plotHeight - ((p - paddedMin) / paddedRange) * plotHeight;
-    const yToPrice = (y: number) =>
-      paddedMin + ((plotTop + plotHeight - y) / plotHeight) * paddedRange;
+    // Логарифмическая шкала: равные проценты — равные расстояния (только если вся шкала выше нуля)
+    const useLog = Boolean(plotConfig.logScale) && paddedMin > 0;
+    const lMin = useLog ? Math.log(paddedMin) : 0;
+    const lRange = useLog ? Math.max(1e-12, Math.log(paddedMax) - lMin) : 1;
+    const priceToY = useLog
+      ? (p: number) => plotTop + plotHeight - ((Math.log(Math.max(p, 1e-12)) - lMin) / lRange) * plotHeight
+      : (p: number) => plotTop + plotHeight - ((p - paddedMin) / paddedRange) * plotHeight;
+    const yToPrice = useLog
+      ? (y: number) => Math.exp(lMin + ((plotTop + plotHeight - y) / plotHeight) * lRange)
+      : (y: number) => paddedMin + ((plotTop + plotHeight - y) / plotHeight) * paddedRange;
 
     const totalSlots = Math.max(1, visibleSlice.totalSlots);
     const stepX = plotWidth / totalSlots;
@@ -959,6 +985,9 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     pair,
     timeframe,
     plotConfig.showTrades,
+    plotConfig.logScale,
+    plotConfig.subPaneRatio,
+    oscPanes,
     hasSubOscillator,
     pricePanOffset,
     priceScaleMult,
@@ -2073,123 +2102,128 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     actionHitBoxesRef.current = nextActionHitBoxes;
     drawingPointTargetsRef.current = nextDrawingPointTargets;
 
-    // 10. LOWER OSCILLATOR SUB-PANE: RSI (14) OR MACD (12, 26, 9)
+    // 10. НИЖНИЕ ПАНЕЛИ: RSI / MACD / ATR — каждая своя, значения под курсором (или последней свечи)
     if (hasSubOscillator && subPaneHeight > 40) {
-      ctx.save();
-      ctx.fillStyle = '#11151f';
-      ctx.fillRect(plotLeft, subTop + 1, plotRight - plotLeft, subPaneHeight - 1);
-
-      if (plotConfig.showRsi) {
-        const rsiTop = subTop + 14;
-        const rsiBot = subBottom - 6;
-        const rsiH = Math.max(20, rsiBot - rsiTop);
-        const rsiToY = (v: number) => rsiBot - (Math.max(0, Math.min(100, v)) / 100) * rsiH;
-
-        const y70 = rsiToY(70);
-        const y30 = rsiToY(30);
-        ctx.fillStyle = 'rgba(168, 85, 247, 0.08)';
-        ctx.fillRect(plotLeft, y70, plotRight - plotLeft, y30 - y70);
-
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-        ctx.setLineDash([3, 3]);
+      const paneH = subPaneHeight / oscPanes.length;
+      const valIdx =
+        visibleSlice.startIdx + (hoverIndex !== null && items[hoverIndex] ? hoverIndex : items.length - 1);
+      const fmtV = (v: number | null | undefined, d = 2) =>
+        v === null || v === undefined || !Number.isFinite(v) ? '—' : formatAxisPrice(Number(v.toFixed(d > 2 ? d : 8)));
+      const drawCurve = (arr: (number | null)[], col: string, toY: (v: number) => number, w = 1.4) => {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = w;
         ctx.beginPath();
-        ctx.moveTo(plotLeft, y70);
-        ctx.lineTo(plotRight, y70);
-        ctx.moveTo(plotLeft, y30);
-        ctx.lineTo(plotRight, y30);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        ctx.fillStyle = '#9ca3af';
-        ctx.font = '10px monospace';
-        ctx.textAlign = 'left';
-        ctx.fillText('70', plotRight + 6, y70 + 3);
-        ctx.fillText('30', plotRight + 6, y30 + 3);
-
-        ctx.strokeStyle = '#a855f7';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        let started = false;
-        let lastRsiVal: number | null = null;
+        let st = false;
         for (let i = 0; i < items.length; i++) {
-          const gIdx = visibleSlice.startIdx + i;
-          const v = indicators.rsi14[gIdx];
+          const v = arr[visibleSlice.startIdx + i];
           if (v === null || v === undefined) continue;
-          lastRsiVal = v;
           const x = idxToX(i);
-          const y = rsiToY(v);
-          if (!started) {
+          const y = toY(v);
+          if (!st) {
             ctx.moveTo(x, y);
-            started = true;
+            st = true;
           } else {
             ctx.lineTo(x, y);
           }
         }
         ctx.stroke();
+      };
+      oscPanes.forEach((kind, pi) => {
+        const pTop = subTop + pi * paneH;
+        const pBot = pTop + paneH;
+        const top = pTop + 16;
+        const bot = pBot - 6;
+        const h = Math.max(15, bot - top);
+        ctx.save();
+        ctx.fillStyle = '#11151f';
+        ctx.fillRect(plotLeft, pTop + 1, plotRight - plotLeft, paneH - 1);
+        ctx.strokeStyle = '#2a2e39';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(plotLeft, pTop + 0.5);
+        ctx.lineTo(width, pTop + 0.5);
+        ctx.stroke();
+        ctx.font = '10px monospace';
+        ctx.textAlign = 'left';
 
-        ctx.fillStyle = '#c084fc';
-        ctx.font = 'bold 10.5px monospace';
-        ctx.fillText(
-          `RSI (14): ${lastRsiVal !== null ? lastRsiVal.toFixed(2) : '—'}`,
-          plotLeft + 8,
-          subTop + 12
-        );
-      } else if (plotConfig.showMacd) {
-        const macdTop = subTop + 16;
-        const macdBot = subBottom - 6;
-        const macdMid = (macdTop + macdBot) / 2;
-        const halfH = Math.max(15, (macdBot - macdTop) / 2);
-
-        let maxAbs = 1e-6;
-        for (let i = 0; i < items.length; i++) {
-          const gIdx = visibleSlice.startIdx + i;
-          const m = Math.abs(indicators.macdLine[gIdx] || 0);
-          const s = Math.abs(indicators.macdSignal[gIdx] || 0);
-          const h = Math.abs(indicators.macdHist[gIdx] || 0);
-          maxAbs = Math.max(maxAbs, m, s, h);
-        }
-
-        const valToY = (v: number) => macdMid - (v / maxAbs) * halfH;
-
-        for (let i = 0; i < items.length; i++) {
-          const gIdx = visibleSlice.startIdx + i;
-          const h = indicators.macdHist[gIdx];
-          if (h === null) continue;
-          const x = idxToX(i);
-          const y = valToY(h);
-          ctx.fillStyle = h >= 0 ? 'rgba(16, 185, 129, 0.55)' : 'rgba(239, 68, 68, 0.55)';
-          ctx.fillRect(x - candleWidth / 2, Math.min(macdMid, y), candleWidth, Math.abs(y - macdMid));
-        }
-
-        const drawMacdCurve = (arr: (number | null)[], col: string) => {
-          ctx.strokeStyle = col;
-          ctx.lineWidth = 1.3;
+        if (kind === 'rsi') {
+          const toY = (v: number) => bot - (Math.max(0, Math.min(100, v)) / 100) * h;
+          const y70 = toY(70);
+          const y30 = toY(30);
+          ctx.fillStyle = 'rgba(168, 85, 247, 0.08)';
+          ctx.fillRect(plotLeft, y70, plotRight - plotLeft, y30 - y70);
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+          ctx.setLineDash([3, 3]);
           ctx.beginPath();
-          let st = false;
-          for (let i = 0; i < items.length; i++) {
-            const v = arr[visibleSlice.startIdx + i];
-            if (v === null) continue;
-            const x = idxToX(i);
-            const y = valToY(v);
-            if (!st) {
-              ctx.moveTo(x, y);
-              st = true;
-            } else {
-              ctx.lineTo(x, y);
-            }
-          }
+          ctx.moveTo(plotLeft, y70);
+          ctx.lineTo(plotRight, y70);
+          ctx.moveTo(plotLeft, y30);
+          ctx.lineTo(plotRight, y30);
           ctx.stroke();
-        };
-
-        drawMacdCurve(indicators.macdLine, '#2962ff');
-        drawMacdCurve(indicators.macdSignal, '#f59e0b');
-
-        ctx.fillStyle = '#60a5fa';
-        ctx.font = 'bold 10.5px monospace';
-        ctx.fillText('MACD (12, 26, 9)', plotLeft + 8, subTop + 12);
-      }
-
-      ctx.restore();
+          ctx.setLineDash([]);
+          ctx.fillStyle = '#9ca3af';
+          ctx.fillText('70', plotRight + 6, y70 + 3);
+          ctx.fillText('30', plotRight + 6, y30 + 3);
+          drawCurve(indicators.rsi14, '#a855f7', toY, 1.5);
+          const v = indicators.rsi14[valIdx];
+          ctx.fillStyle = '#c084fc';
+          ctx.font = 'bold 10.5px monospace';
+          ctx.fillText(`RSI ${indParams.rsiLen}: ${v !== null && v !== undefined ? v.toFixed(2) : '—'}`, plotLeft + 8, pTop + 12);
+        } else if (kind === 'macd') {
+          const mid = (top + bot) / 2;
+          const halfH = Math.max(8, (bot - top) / 2);
+          let maxAbs = 1e-12;
+          for (let i = 0; i < items.length; i++) {
+            const g = visibleSlice.startIdx + i;
+            maxAbs = Math.max(maxAbs, Math.abs(indicators.macdLine[g] || 0), Math.abs(indicators.macdSignal[g] || 0), Math.abs(indicators.macdHist[g] || 0));
+          }
+          const toY = (v: number) => mid - (v / maxAbs) * halfH;
+          for (let i = 0; i < items.length; i++) {
+            const hv = indicators.macdHist[visibleSlice.startIdx + i];
+            if (hv === null || hv === undefined) continue;
+            const x = idxToX(i);
+            const y = toY(hv);
+            ctx.fillStyle = hv >= 0 ? 'rgba(16, 185, 129, 0.55)' : 'rgba(239, 68, 68, 0.55)';
+            ctx.fillRect(x - candleWidth / 2, Math.min(mid, y), candleWidth, Math.abs(y - mid));
+          }
+          drawCurve(indicators.macdLine, '#2962ff', toY, 1.3);
+          drawCurve(indicators.macdSignal, '#f59e0b', toY, 1.3);
+          ctx.fillStyle = '#60a5fa';
+          ctx.font = 'bold 10.5px monospace';
+          ctx.fillText(
+            `MACD ${indParams.macdFast}, ${indParams.macdSlow}, ${indParams.macdSignal}: ${fmtV(indicators.macdLine[valIdx])}  сигн. ${fmtV(indicators.macdSignal[valIdx])}  гист. ${fmtV(indicators.macdHist[valIdx])}`,
+            plotLeft + 8,
+            pTop + 12
+          );
+        } else {
+          let lo = Infinity;
+          let hi = -Infinity;
+          for (let i = 0; i < items.length; i++) {
+            const v = indicators.atr[visibleSlice.startIdx + i];
+            if (v === null || v === undefined) continue;
+            lo = Math.min(lo, v);
+            hi = Math.max(hi, v);
+          }
+          if (Number.isFinite(lo) && Number.isFinite(hi)) {
+            const span = Math.max(1e-12, hi - lo);
+            const toY = (v: number) => bot - ((v - lo) / span) * h;
+            drawCurve(indicators.atr, '#f97316', toY, 1.4);
+            ctx.fillStyle = '#9ca3af';
+            ctx.fillText(formatAxisPrice(hi), plotRight + 6, top + 3);
+            ctx.fillText(formatAxisPrice(lo), plotRight + 6, bot + 3);
+          }
+          const v = indicators.atr[valIdx];
+          const c = items[valIdx - visibleSlice.startIdx];
+          ctx.fillStyle = '#fb923c';
+          ctx.font = 'bold 10.5px monospace';
+          ctx.fillText(
+            `ATR ${indParams.atrLen}: ${fmtV(v)}${v && c && c.close > 0 ? ` (${((v / c.close) * 100).toFixed(2)}%)` : ''}`,
+            plotLeft + 8,
+            pTop + 12
+          );
+        }
+        ctx.restore();
+      });
     }
 
     // 11. TRADINGVIEW TOP-LEFT SYMBOL + OHLCV STATUS BAR OVERLAY & CROSSHAIR
@@ -2232,6 +2266,29 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       ctx.font = '11px monospace';
       ctx.fillStyle = valColor;
       ctx.fillText(ohlcText, plotLeft + 10 + symW, plotTop + 8.5);
+
+      // Строка индикаторов основного графика: значения на свече под курсором
+      const gi = visibleSlice.startIdx + (hoverIndex !== null && items[hoverIndex] ? hoverIndex : items.length - 1);
+      const legend: Array<{ t: string; c: string }> = [];
+      const fv = (v: number | null | undefined) => (v === null || v === undefined ? '—' : formatAxisPrice(v));
+      if (plotConfig.showEma20) legend.push({ t: `EMA ${indParams.emaFast} ${fv(indicators.ema20[gi])}`, c: '#38bdf8' });
+      if (plotConfig.showEma50) legend.push({ t: `EMA ${indParams.emaSlow} ${fv(indicators.ema50[gi])}`, c: '#f59e0b' });
+      if (plotConfig.showSma200) legend.push({ t: `SMA ${indParams.smaLong} ${fv(indicators.sma200[gi])}`, c: '#a855f7' });
+      if (plotConfig.showBollinger)
+        legend.push({ t: `BB ${indParams.bbLen}, ${indParams.bbMult} ${fv(indicators.bbUpper[gi])} / ${fv(indicators.bbMid[gi])} / ${fv(indicators.bbLower[gi])}`, c: '#06b6d4' });
+      if (plotConfig.showVwap) legend.push({ t: `VWAP ${fv(indicators.vwap[gi])}`, c: '#eab308' });
+      if (legend.length > 0) {
+        ctx.font = '10.5px monospace';
+        let lx = plotLeft + 10;
+        const lw = legend.reduce((s, l) => s + ctx.measureText(l.t).width + 14, 0);
+        ctx.fillStyle = 'rgba(19, 23, 34, 0.8)';
+        ctx.fillRect(plotLeft + 4, plotTop + 27, lw + 6, 17);
+        for (const l of legend) {
+          ctx.fillStyle = l.c;
+          ctx.fillText(l.t, lx, plotTop + 30);
+          lx += ctx.measureText(l.t).width + 14;
+        }
+      }
       ctx.restore();
     }
 
@@ -2467,6 +2524,13 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    // 0. Граница между графиком и нижними панелями — тянем, чтобы изменить их высоту
+    if (hasSubOscillator && x <= chartGeometry.plotRight && Math.abs(y - chartGeometry.plotBottom) <= 4) {
+      dragModeRef.current = 'subDivider';
+      setDragMode('subDivider');
+      return;
+    }
+
     // 1. Check if clicking a [×] delete button on a Bot Level, Pinned Ruler, or Drawing!
     const hitDelete = findHitDeleteBox(x, y);
     if (hitDelete) {
@@ -2647,6 +2711,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     onUpdateTradeLevel,
     onUpdateBotLevel,
     onUpdateDrawing,
+    onChangePlotConfig,
+    plotConfig,
   });
   dragCallbacksRef.current = {
     loadOlderHistory,
@@ -2654,6 +2720,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     onUpdateTradeLevel,
     onUpdateBotLevel,
     onUpdateDrawing,
+    onChangePlotConfig,
+    plotConfig,
   };
 
   // Mount-once global window drag listener reading/writing synchronous refs so fast mouse drags never lose state
@@ -2689,6 +2757,19 @@ export const CandleChart: React.FC<CandleChartProps> = ({
           const nextState = { ...prev, currentPrice: cleanPrice };
           draggingLevelRef.current = nextState;
           setDraggingLevel(nextState);
+        }
+        return;
+      }
+
+      if (mode === 'subDivider' && canvasRef.current) {
+        const rect = canvasRef.current.getBoundingClientRect();
+        const y = e.clientY - rect.top;
+        const full = Math.max(1, geom.subBottom - geom.plotTop);
+        const ratio = Math.max(0.1, Math.min(0.65, (geom.subBottom - y) / full));
+        if (Math.abs((cbs.plotConfig.subPaneRatio ?? -1) - ratio) > 0.004) {
+          const next = { ...cbs.plotConfig, subPaneRatio: Number(ratio.toFixed(3)) };
+          cbs.plotConfig = next;
+          cbs.onChangePlotConfig(next);
         }
         return;
       }
@@ -2971,6 +3052,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     plotConfig.showVolumeProfile,
     plotConfig.showRsi,
     plotConfig.showMacd,
+    plotConfig.showAtr,
   ].filter(Boolean).length;
 
   const utcPlus3Clock = useMemo(() => {
@@ -3196,10 +3278,10 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                   На основном графике
                 </div>
                 {[
-                  { key: 'showEma20', label: 'EMA 20 (Экспоненц. средняя)', color: '#38bdf8' },
-                  { key: 'showEma50', label: 'EMA 50 (Экспоненц. средняя)', color: '#f59e0b' },
-                  { key: 'showSma200', label: 'SMA 200 (Простая средняя)', color: '#a855f7' },
-                  { key: 'showBollinger', label: 'Bollinger Bands (20, 2)', color: '#06b6d4' },
+                  { key: 'showEma20', label: `EMA ${indParams.emaFast} (Экспоненц. средняя)`, color: '#38bdf8' },
+                  { key: 'showEma50', label: `EMA ${indParams.emaSlow} (Экспоненц. средняя)`, color: '#f59e0b' },
+                  { key: 'showSma200', label: `SMA ${indParams.smaLong} (Простая средняя)`, color: '#a855f7' },
+                  { key: 'showBollinger', label: `Bollinger Bands (${indParams.bbLen}, ${indParams.bbMult})`, color: '#06b6d4' },
                   { key: 'showVwap', label: 'VWAP (Средневзв. по объёму)', color: '#eab308' },
                   {
                     key: 'showVolumeProfile',
@@ -3237,21 +3319,16 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                 })}
 
                 <div className="border-t border-[#2a2e39] pt-1.5 text-[10.5px] font-semibold text-[#9ca3af] px-1 uppercase">
-                  Осцилляторы (нижняя панель)
+                  Нижние панели (можно все сразу)
                 </div>
                 {[
-                  {
-                    key: 'showRsi',
-                    otherKey: 'showMacd',
-                    label: 'RSI 14 (Индекс отн. силы)',
-                    color: '#a855f7',
-                  },
+                  { key: 'showRsi', label: `RSI ${indParams.rsiLen} (Индекс отн. силы)`, color: '#a855f7' },
                   {
                     key: 'showMacd',
-                    otherKey: 'showRsi',
-                    label: 'MACD (12, 26, 9 Гистограмма)',
+                    label: `MACD (${indParams.macdFast}, ${indParams.macdSlow}, ${indParams.macdSignal})`,
                     color: '#2962ff',
                   },
+                  { key: 'showAtr', label: `ATR ${indParams.atrLen} (Средний ход свечи)`, color: '#f97316' },
                 ].map((item) => {
                   const active = Boolean((plotConfig as any)[item.key]);
                   return (
@@ -3262,7 +3339,6 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                         onChangePlotConfig({
                           ...plotConfig,
                           [item.key]: !active,
-                          [item.otherKey]: false,
                         })
                       }
                       className={`w-full px-2 py-1 rounded-[3px] flex items-center justify-between text-left transition-colors ${
@@ -3282,6 +3358,55 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                     </button>
                   );
                 })}
+
+                <div className="border-t border-[#2a2e39] pt-1.5 flex items-center justify-between px-1">
+                  <span className="text-[10.5px] font-semibold text-[#9ca3af] uppercase">Периоды</span>
+                  {plotConfig.indicatorParams && Object.keys(plotConfig.indicatorParams).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onChangePlotConfig({ ...plotConfig, indicatorParams: {} })}
+                      className="text-[10px] text-[#60a5fa] hover:text-white"
+                    >
+                      Сбросить
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1 px-1">
+                  {(
+                    [
+                      ['emaFast', 'EMA быстрая', 1],
+                      ['emaSlow', 'EMA медленная', 1],
+                      ['smaLong', 'SMA', 1],
+                      ['bbLen', 'BB период', 1],
+                      ['bbMult', 'BB ширина', 0.1],
+                      ['rsiLen', 'RSI', 1],
+                      ['macdFast', 'MACD быстр.', 1],
+                      ['macdSlow', 'MACD медл.', 1],
+                      ['macdSignal', 'MACD сигнал', 1],
+                      ['atrLen', 'ATR', 1],
+                    ] as Array<[keyof IndicatorParams, string, number]>
+                  ).map(([k, label, step]) => (
+                    <label key={k} className="flex items-center justify-between gap-1 text-[10.5px] text-[#cfd6df]">
+                      <span className="truncate">{label}</span>
+                      <input
+                        type="number"
+                        min={step < 1 ? 0.1 : 1}
+                        max={step < 1 ? 10 : 500}
+                        step={step}
+                        value={indParams[k]}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (!Number.isFinite(v) || v <= 0 || v > (step < 1 ? 10 : 500)) return;
+                          onChangePlotConfig({
+                            ...plotConfig,
+                            indicatorParams: { ...(plotConfig.indicatorParams || {}), [k]: step < 1 ? v : Math.round(v) },
+                          });
+                        }}
+                        className="w-[52px] px-1 py-0.5 bg-[#131722] border border-[#363a45] rounded-[3px] text-right font-mono text-[10.5px] text-white focus:outline-none focus:border-[#2962ff]"
+                      />
+                    </label>
+                  ))}
+                </div>
               </div>
             )}
           </div>
@@ -3772,7 +3897,11 @@ export const CandleChart: React.FC<CandleChartProps> = ({
               setHoveredDeleteId(null);
             }}
             className={`absolute inset-0 block w-full h-full ${
-              hoveredDeleteId
+              dragMode === 'subDivider' ||
+              (dragMode === 'none' && hasSubOscillator && mousePos && mousePos.x <= chartGeometry.plotRight &&
+                Math.abs(mousePos.y - chartGeometry.plotBottom) <= 4)
+                ? 'cursor-row-resize'
+                : hoveredDeleteId
                 ? 'cursor-pointer'
                 : activeTool !== 'cursor'
                 ? 'cursor-crosshair'
@@ -3894,6 +4023,14 @@ export const CandleChart: React.FC<CandleChartProps> = ({
               }`}
             >
               Авто
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangePlotConfig({ ...plotConfig, logScale: !plotConfig.logScale })}
+              title="Логарифмическая шкала: одинаковые проценты движения — одинаковое расстояние"
+              className={`hover:text-white ${plotConfig.logScale ? 'text-[#2962ff] font-bold' : ''}`}
+            >
+              лог
             </button>
           </div>
         </div>
