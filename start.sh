@@ -12,4 +12,4 @@ if [ -d "/data" ]; then
 fi
 
 echo "Запуск сервера FreqUI ScalpBot на порту ${PORT:-3000}..."
-exec npx tsx server.ts
+exec node --import tsx server.ts

@@ -10529,6 +10529,20 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`FreqtradeUI Server listening on http://0.0.0.0:${PORT}`);
   });
+
+  // Railway при каждом деплое останавливает старый контейнер сигналом SIGTERM. Раньше процесс завершался
+  // с ошибкой («npm error signal SIGTERM»), и Railway помечал старый деплой как «crashed».
+  // Теперь выходим штатно с кодом 0. SQLite пишется синхронно — данные уже сохранены.
+  let shuttingDown = false;
+  for (const sig of ['SIGTERM', 'SIGINT'] as const) {
+    process.on(sig, () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      console.log(`[shutdown] получен ${sig}, останавливаемся штатно`);
+      setTimeout(() => process.exit(0), 3000).unref();
+      httpServer.close(() => process.exit(0));
+    });
+  }
 }
 
 startServer();
