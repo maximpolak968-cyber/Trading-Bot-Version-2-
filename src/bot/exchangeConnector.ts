@@ -2501,7 +2501,9 @@ export async function testExchangeConnection(
       liveWsState.exchange === 'binance' &&
       liveWsState.wsConnected &&
       isPrivateWsStreamOpen('binance', cleanKey) &&
-      Date.now() - liveWsState.lastRestBootstrapAt < 90_000
+      Date.now() - liveWsState.lastRestBootstrapAt < 90_000 &&
+      // баланс из потока сверяем с REST не реже раза в 5 минут, чтобы ошибка потока не держалась часами
+      Date.now() - (liveWsState.lastAccountRestAt || 0) < 300_000
     ) {
       const statusMsg = `Успешно подключено к ${liveWsState.networkLabel} [WebSocket Live] (Пинг: 1 мс | Баланс: ${liveWsState.walletBalanceUsdt.toFixed(2)} USDT | Плавающий PnL: ${liveWsState.unrealizedPnlUsdt >= 0 ? '+' : ''}${liveWsState.unrealizedPnlUsdt.toFixed(2)} USDT | Доступно: ${liveWsState.availableBalanceUsdt.toFixed(2)} USDT | Открытых позиций: ${liveWsState.positions.length})`;
       return {
@@ -2771,6 +2773,7 @@ export async function testExchangeConnection(
             canTrade,
             dualSidePosition: dualSide,
             walletAssets: binanceWalletAssets,
+            lastAccountRestAt: Date.now(),
             positions: hasCompletePositionsArray ? parsedPositions : existingWsState?.positions || [],
             closedPnl: existingWsState?.closedPnl || [],
             wsConnected: isPrivateWsStreamOpen('binance', cleanKey),
