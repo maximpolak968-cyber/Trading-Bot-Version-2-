@@ -386,6 +386,7 @@ export class SqliteBotDatabase {
       ['rehedge_stop_qty', 'REAL'],
       ['whipsaw_stop_price', 'REAL'],
       ['tail_bites_count', 'INTEGER DEFAULT 0'],
+      ['exchange_realized_pnl', 'REAL'],
     ];
     for (const [col, def] of extraTradeCols) {
       try {
@@ -1109,7 +1110,8 @@ export class SqliteBotDatabase {
             planned_dca_json, orders_json, initial_open_rate,
             account_id, account_name, parent_trade_id,
             current_rate, synced_accounts_json, open_timestamp, close_timestamp, user_id,
-            campaign_role, rehedge_stop_price, rehedge_stop_qty, whipsaw_stop_price, tail_bites_count
+            campaign_role, rehedge_stop_price, rehedge_stop_qty, whipsaw_stop_price, tail_bites_count,
+            exchange_realized_pnl
           ) VALUES (
             ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
@@ -1124,7 +1126,8 @@ export class SqliteBotDatabase {
             ?, ?, ?,
             ?, ?, ?,
             ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?,
+            ?
           )
         `);
         stmt.run(
@@ -1186,7 +1189,8 @@ export class SqliteBotDatabase {
           trade.rehedge_stop_price ?? null,
           trade.rehedge_stop_qty ?? null,
           trade.whipsaw_stop_price ?? null,
-          trade.tail_bites_count ?? 0
+          trade.tail_bites_count ?? 0,
+          typeof trade.exchange_realized_pnl === 'number' ? trade.exchange_realized_pnl : null
         );
       } else {
         const effectiveDcaCount = Math.max(
@@ -1210,7 +1214,7 @@ export class SqliteBotDatabase {
             account_id = ?, account_name = ?, parent_trade_id = ?,
             current_rate = ?, synced_accounts_json = ?, open_timestamp = ?, close_timestamp = ?,
             user_id = ?,
-            campaign_role = ?, rehedge_stop_price = ?, rehedge_stop_qty = ?, whipsaw_stop_price = ?, tail_bites_count = ?
+            campaign_role = ?, rehedge_stop_price = ?, rehedge_stop_qty = ?, whipsaw_stop_price = ?, tail_bites_count = ?, exchange_realized_pnl = ?
           WHERE id = ?
         `);
         stmt.run(
@@ -1266,6 +1270,7 @@ export class SqliteBotDatabase {
           trade.rehedge_stop_qty ?? null,
           trade.whipsaw_stop_price ?? null,
           trade.tail_bites_count ?? 0,
+          typeof trade.exchange_realized_pnl === 'number' ? trade.exchange_realized_pnl : null,
           trade.trade_id
         );
       }
@@ -1555,6 +1560,10 @@ export class SqliteBotDatabase {
             r.tail_bites_count !== null && r.tail_bites_count !== undefined
               ? Number(r.tail_bites_count)
               : 0,
+          exchange_realized_pnl:
+            r.exchange_realized_pnl !== null && r.exchange_realized_pnl !== undefined && Number.isFinite(Number(r.exchange_realized_pnl))
+              ? Number(r.exchange_realized_pnl)
+              : undefined,
           fee_open: Number(r.fee_open || 0),
           fee_close: Number(r.fee_close || 0),
           fee_total: Number(r.fee_total || 0),
