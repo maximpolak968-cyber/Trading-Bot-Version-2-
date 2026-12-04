@@ -4431,6 +4431,11 @@ async function runPaperScalpCycle(force = false): Promise<void> {
       // без режима BTC фильтр пропускает только монеты с нейтральным BTC — то есть всё; ошибку видно в логе по числу проверенных
     }
     const sideCount = (dir: number) => [...open.values()].filter((p) => p.v === 2 && p.dir === dir).length;
+    // монеты, где основной бот уже держит позицию (в одну или обе стороны, лок) — скальпинг туда не входит:
+    // в хедж-режиме биржи скальп-нога слилась бы с позицией бота той же стороны
+    const coinKey = (p: string) => String(p || '').split(':')[0].replace('/', '').toUpperCase();
+    const busy = new Set(tradesStore.filter((t) => t.is_open && t.pair).map((t) => coinKey(t.pair)));
+    let skippedBusy = 0;
     for (const pair of pairs) {
       try {
         const [{ candles: c1h }, { candles: c4h }, { candles: c1d }] = await Promise.all([
@@ -4465,7 +4470,8 @@ async function runPaperScalpCycle(force = false): Promise<void> {
           if (pos.status === 'closed') { open.delete(pair); pos = undefined; }
         }
         // 2) нет позиции — проверяем сигнал на последней закрытой свече (вход по открытию текущего часа)
-        if (!pos && liquid.has(pair) && forming && closed.length >= 200) {
+        if (!pos && liquid.has(pair) && busy.has(coinKey(pair))) skippedBusy++;
+        else if (!pos && liquid.has(pair) && forming && closed.length >= 200) {
           const last = closed[closed.length - 1];
           const reg = assessMarketRegime(assessTimeframeTrend(c1d, '1D'), assessTimeframeTrend(c4h, '4H'));
           const regimeDir = reg.allow_entry && reg.primary_side ? (reg.primary_side === 'long' ? 1 : -1) : 0;
@@ -4491,7 +4497,7 @@ async function runPaperScalpCycle(force = false): Promise<void> {
       }
     }
     paperScalpLastHour = hourStart;
-    console.info(`[paper-scalp] ${new Date(hourStart).toISOString().slice(0, 13)}h: ликвидных ${universe.length}, BTC ${btcDir}, проверено ${checked}/${pairs.length}, ошибок ${failed}, открыто ${opened}, закрыто ${closedNow}, открытых всего ${open.size}`);
+    console.info(`[paper-scalp] ${new Date(hourStart).toISOString().slice(0, 13)}h: ликвидных ${universe.length}, BTC ${btcDir}, проверено ${checked}/${pairs.length}, ошибок ${failed}, пропущено (монета у бота) ${skippedBusy}, открыто ${opened}, закрыто ${closedNow}, открытых всего ${open.size}`);
   } finally {
     paperScalpRunning = false;
   }
