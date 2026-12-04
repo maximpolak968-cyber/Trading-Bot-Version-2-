@@ -3986,16 +3986,19 @@ async function reconcileClosedTradesWithFills(days: number, apply: boolean): Pro
       if (!res.success) { errors.push(`${acc.name || acc.id} ${pair}: ${(res as any).error || 'error'}`); continue; }
       for (const t of list) {
         const side = t.is_short ? 'SHORT' : 'LONG';
-        const from = t.open_timestamp! - 60_000;
-        const to = t.close_timestamp! + 300_000;
+        // соседние сделки этого аккаунта по той же монете и стороне: окно не заходит на их время жизни
+        const siblings = accTrades.filter((o) => o.trade_id !== t.trade_id && o.pair === pair && !!o.is_short === !!t.is_short && (o.open_timestamp || 0) > 0);
+        const prevClose = Math.max(0, ...siblings.filter((o) => !o.is_open && (o.close_timestamp || 0) <= t.open_timestamp!).map((o) => o.close_timestamp || 0));
+        const nextOpen = Math.min(Infinity, ...siblings.filter((o) => (o.open_timestamp || 0) >= t.close_timestamp!).map((o) => o.open_timestamp!));
+        const from = Math.max(t.open_timestamp! - 60_000, prevClose + 1);
+        const to = Math.min(t.close_timestamp! + 300_000, nextOpen - 1);
         const row: PnlAuditRow = {
           trade_id: t.trade_id, pair, side: t.is_short ? 'S' : 'L', account: acc.name || acc.id, close_date: t.close_date || '',
           exit_reason: t.exit_reason || '', site_pnl: Number((t.profit_abs || 0).toFixed(4)), exchange_pnl: null, diff: null, fees: null, fills: 0, status: '',
         };
         // другая сделка этого аккаунта по той же монете и стороне, пересекающаяся по времени, — исполнения не разделить
-        const overlap = accTrades.some(
-          (o) => o.trade_id !== t.trade_id && o.pair === pair && !!o.is_short === !!t.is_short &&
-            (o.open_timestamp || 0) - 60_000 < to && (o.is_open ? Date.now() : (o.close_timestamp || 0) + 300_000) > from
+        const overlap = siblings.some(
+          (o) => o.open_timestamp! < t.close_timestamp! && (o.is_open ? Date.now() : o.close_timestamp || 0) > t.open_timestamp!
         );
         const fills = res.fills.filter((f) => f.positionSide === side && f.time >= from && f.time <= to);
         row.fills = fills.length;
