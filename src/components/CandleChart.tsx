@@ -188,17 +188,31 @@ const TIMEFRAME_MS: Record<string, number> = {
   '1w': 604_800_000,
 };
 
-// Окно просмотра считается в СВЕЧАХ от последней свечи (как в TradingView), а не в процентах от загруженной истории:
-// left — сколько свечей от последней до левого края, right — пустое место справа (в свечах, «будущее»).
-// Догрузка старой истории и смена таймфрейма больше не сжимают график.
-const FUTURE_BARS = 6;
-const MIN_VISIBLE_BARS = 12;
-const MAX_VISIBLE_BARS = 5000;
-/** Сколько свечей показать по умолчанию: по ширине графика, ~7 px на свечу (как шаг свечей в TradingView) */
-function defaultVisibleBars(width: number): number {
-  return Math.max(60, Math.min(260, Math.round(Math.max(300, width - 90) / 7)));
+// Горизонтальная шкала как в TradingView: состояние — ШИРИНА СВЕЧИ в пикселях (spacing) и отступ справа в свечах (offset).
+// Свечи никогда не растягиваются под окно: сколько влезает по ширине — столько и видно. Если истории мало
+// (крупный таймфрейм, молодая монета) — вся история видна целиком, слева пусто. Смена таймфрейма сохраняет
+// ширину свечей и прыгает к последней свече; колесо мыши меняет только ширину свечей (правый край на месте).
+const FUTURE_BARS = 5;
+const DEFAULT_BAR_SPACING = 6;
+const MIN_BAR_SPACING = 1;
+const MAX_BAR_SPACING = 60;
+const PLOT_H_PADDING = 90; // plotLeft (8) + правая шкала цен (82)
+const SPACING_STORAGE_KEY = 'scalpbot_chart_bar_spacing';
+type ChartView = { spacing: number; offset: number };
+const clampSpacing = (v: number) => Math.max(MIN_BAR_SPACING, Math.min(MAX_BAR_SPACING, v));
+function loadSpacing(): number {
+  try {
+    const v = Number(localStorage.getItem(SPACING_STORAGE_KEY));
+    return Number.isFinite(v) && v > 0 ? clampSpacing(v) : DEFAULT_BAR_SPACING;
+  } catch {
+    return DEFAULT_BAR_SPACING;
+  }
 }
-type ChartView = { left: number; right: number };
+/** Ограничиваем отступ: справа пустоты не больше 70% окна, слева правый край не раньше 3-й свечи истории */
+function clampOffset(offset: number, spacing: number, plotWidth: number, total: number): number {
+  const barsFit = plotWidth / spacing;
+  return Math.max(Math.min(FUTURE_BARS, 3 - total), Math.min(barsFit * 0.7, offset));
+}
 
 function formatAxisPrice(val: number): string {
   if (!Number.isFinite(val)) return '';
@@ -604,7 +618,14 @@ export const CandleChart: React.FC<CandleChartProps> = ({
   const [reachedBeginning, setReachedBeginning] = useState(false);
 
   // Range slider & TradingView viewport state (allows > 100% for right-side future space!)
-  const [view, setView] = useState<ChartView>(() => ({ left: defaultVisibleBars(900), right: FUTURE_BARS }));
+  const [view, setView] = useState<ChartView>(() => ({ spacing: loadSpacing(), offset: FUTURE_BARS }));
+  useEffect(() => {
+    try {
+      localStorage.setItem(SPACING_STORAGE_KEY, String(view.spacing));
+    } catch {
+      /* ignore */
+    }
+  }, [view.spacing]);
 
   // Vertical price scale adjustment (TradingView right price axis drag)
   const [priceScaleMult, setPriceScaleMult] = useState<number>(1);
@@ -719,14 +740,13 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     setReachedBeginning(false);
     setPriceScaleMult(1);
     setPricePanOffset(0);
-    setView({ left: defaultVisibleBars(dimensionsRef.current.width), right: FUTURE_BARS });
+    // как в TradingView: ширина свечей сохраняется, переходим к последней свече
+    setView((v) => ({ spacing: v.spacing, offset: FUTURE_BARS }));
     setHoverIndex(null);
     setDraftPoints([]);
     setSelectedDrawingId(null);
   }, [pair, timeframe]);
 
-  const dimensionsRef = useRef(dimensions);
-  dimensionsRef.current = dimensions;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -803,23 +823,30 @@ export const CandleChart: React.FC<CandleChartProps> = ({
   );
   const indicators = useMemo(() => computeIndicators(processedCandles, indParams), [processedCandles, indParams]);
 
-  // Visible slice: view.left bars back from the last candle, view.right empty "future" slots on the right (TradingView style)
+  // Visible slice: fixed bar spacing + right offset in bars (TradingView time scale)
   const visibleSlice = useMemo(() => {
     const total = processedCandles.length;
     if (total === 0) {
-      return { items: [] as ParsedCandle[], startIdx: 0, endIdx: 0, totalSlots: 0 };
+      return { items: [] as ParsedCandle[], startIdx: 0, endIdx: 0, totalSlots: 0, originShift: 0, startPos: 0, barsFit: 1 };
     }
-    const startIdx = Math.max(0, Math.min(total - 5, Math.floor(total - view.left)));
-    const rawEndSlot = Math.max(startIdx + MIN_VISIBLE_BARS, Math.ceil(total + view.right));
-    const endIdx = Math.min(total, rawEndSlot);
-    const totalSlots = Math.max(endIdx - startIdx, rawEndSlot - startIdx);
+    const plotW = Math.max(100, dimensions.width - PLOT_H_PADDING);
+    const spacing = view.spacing;
+    const endPos = total + view.offset; // правый край графика в номерах свечей (может быть дробным)
+    const startPos = endPos - plotW / spacing; // левый край (может быть < 0 — тогда слева пусто)
+    const startIdx = Math.max(0, Math.min(total - 1, Math.floor(startPos)));
+    const endIdx = Math.max(startIdx + 1, Math.min(total, Math.ceil(endPos)));
+    const totalSlots = Math.max(1, Math.ceil(endPos) - startIdx);
     return {
       items: processedCandles.slice(startIdx, endIdx),
       startIdx,
       endIdx,
       totalSlots,
+      // сдвиг в пикселях от левого края графика до слота startIdx (> 0, если слева пустое место)
+      originShift: (startIdx - startPos) * spacing,
+      startPos,
+      barsFit: plotW / spacing,
     };
-  }, [processedCandles, view]);
+  }, [processedCandles, view, dimensions.width]);
 
   // Метка «Разбора разворотов» под курсором (та же свеча) — для подсказки с деталями
   const hoveredReversalMarker = useMemo(() => {
@@ -938,9 +965,11 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       : (y: number) => paddedMin + ((plotTop + plotHeight - y) / plotHeight) * paddedRange;
 
     const totalSlots = Math.max(1, visibleSlice.totalSlots);
-    const stepX = plotWidth / totalSlots;
-    const candleWidth = Math.max(1.5, Math.min(13, stepX * 0.74));
-    const idxToX = (idx: number) => plotLeft + idx * stepX + stepX / 2;
+    const stepX = view.spacing; // ширина свечи постоянная, как в TradingView
+    const candleWidth = Math.max(1, Math.min(40, stepX * 0.72));
+    const originX = plotLeft + visibleSlice.originShift; // x левого края слота 0 (= свеча startIdx)
+    const firstSlot = -Math.ceil(Math.max(0, visibleSlice.originShift) / stepX); // пустые слоты слева
+    const idxToX = (idx: number) => originX + idx * stepX + stepX / 2;
 
     const tfMs =
       items.length >= 2
@@ -980,7 +1009,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
 
     const timestampToX = (ts: number) => idxToX(timestampToSlot(ts));
     const xToTimestamp = (x: number) => {
-      const slotIdx = Math.round((x - plotLeft - stepX / 2) / stepX);
+      const slotIdx = Math.round((x - originX - stepX / 2) / stepX);
       return slotToTimestamp(slotIdx);
     };
 
@@ -1004,6 +1033,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       stepX,
       candleWidth,
       idxToX,
+      originX,
+      firstSlot,
       totalSlots,
       tfMs,
       slotToTimestamp,
@@ -1031,7 +1062,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
   const resolvePointAtCursor = useCallback(
     (x: number, y: number): ChartDrawingPoint => {
       const slotIdx = Math.round(
-        (x - chartGeometry.plotLeft - chartGeometry.stepX / 2) / chartGeometry.stepX
+        (x - chartGeometry.originX - chartGeometry.stepX / 2) / chartGeometry.stepX
       );
       const ts = chartGeometry.slotToTimestamp(slotIdx);
       let price = roundDraggedPrice(chartGeometry.yToPrice(y));
@@ -1081,6 +1112,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       stepX,
       candleWidth,
       idxToX,
+      originX,
+      firstSlot,
       totalSlots,
       tfMs,
       slotToTimestamp,
@@ -1110,15 +1143,18 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     }
 
     // 2. VERTICAL & HORIZONTAL TRADINGVIEW GRID LINES + BOTTOM TIME AXIS
-    const labelEvery = Math.max(1, Math.floor(totalSlots / 10));
+    const labelEvery = Math.max(1, Math.round(95 / stepX));
     const isHourlyTf = timeframe.endsWith('h');
     let prevDayKey = '';
 
     ctx.textAlign = 'center';
     ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
 
-    for (let i = 0; i < totalSlots; i += labelEvery) {
+    const gStart = visibleSlice.startIdx + firstSlot;
+    const firstLabel = Math.ceil(gStart / labelEvery) * labelEvery - visibleSlice.startIdx;
+    for (let i = firstLabel; i < totalSlots; i += labelEvery) {
       const x = idxToX(i);
+      if (x < plotLeft || x > plotRight) continue;
       const ts = slotToTimestamp(i);
       const d = new Date(ts);
       const hours = d.getUTCHours();
@@ -1140,7 +1176,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       const datePart = `${String(day).padStart(2, '0')}.${String(month).padStart(2, '0')}`;
       let label = timePart;
 
-      if (timeframe === '1d' || timeframe === '1w' || totalSlots > 350) {
+      if (timeframe === '1d' || timeframe === '1w' || labelEvery * (TIMEFRAME_MS[timeframe] || 3_600_000) >= 86_400_000) {
         label = datePart;
         ctx.font = '11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
       } else if ((hours === 0 && mins === 0) || isNewDay) {
@@ -2526,8 +2562,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       mousePos.y <= subBottom
     ) {
       const slotIdx = Math.max(
-        0,
-        Math.min(totalSlots - 1, Math.floor((mousePos.x - plotLeft) / stepX))
+        firstSlot,
+        Math.min(totalSlots - 1, Math.floor((mousePos.x - originX) / stepX))
       );
       const cx = idxToX(slotIdx);
 
@@ -2927,7 +2963,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     setHoveredLevelKey(hit ? hit.key : null);
 
     if (x >= chartGeometry.plotLeft && x <= chartGeometry.plotRight && visibleSlice.items.length > 0) {
-      const slotIdx = Math.floor((x - chartGeometry.plotLeft) / chartGeometry.stepX);
+      const slotIdx = Math.floor((x - chartGeometry.originX) / chartGeometry.stepX);
       if (slotIdx >= 0 && slotIdx < visibleSlice.items.length) {
         setHoverIndex(slotIdx);
       } else {
@@ -3031,14 +3067,13 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         const rect = sliderEl.getBoundingClientRect();
         const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
         const { view: v0, total } = zoomStateRef.current;
-        const span = v0.left + v0.right;
-        const domain = total + Math.max(FUTURE_BARS, v0.right);
-        const startIdx = Math.max(0, Math.min(total - 5, frac * domain - span / 2));
-        const left = total - startIdx;
-        const next = { left, right: Math.min(span * 0.7, span - left) };
+        const barsFit = geom.plotWidth / v0.spacing;
+        const domain = total + Math.max(FUTURE_BARS, v0.offset);
+        const endPos = frac * domain + barsFit / 2;
+        const next = { spacing: v0.spacing, offset: clampOffset(endPos - total, v0.spacing, geom.plotWidth, total) };
         zoomStateRef.current.view = next;
         setView(next);
-        if (startIdx < 30) {
+        if (total + next.offset - barsFit < 30) {
           cbs.loadOlderHistory();
         }
         return;
@@ -3048,15 +3083,14 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         const dx = e.clientX - dragStartRef.current.x;
         const dy = e.clientY - dragStartRef.current.y;
         const { view: v0, total } = zoomStateRef.current;
-        const span = v0.left + v0.right;
-        const barsShift = dx / Math.max(0.5, geom.stepX);
-        // вправо (dx > 0) — смотрим в прошлое; в будущее не дальше 70% окна, в прошлое не дальше начала истории
-        let left = v0.left + barsShift;
-        left = Math.max(span * 0.3, Math.min(total + 5, left));
-        const next = { left, right: span - left };
+        // тянем вправо (dx > 0) — смотрим в прошлое; ширина свечей не меняется
+        const next = {
+          spacing: v0.spacing,
+          offset: clampOffset(v0.offset - dx / v0.spacing, v0.spacing, geom.plotWidth, total),
+        };
         zoomStateRef.current.view = next;
         setView(next);
-        const nextStart = total - left;
+        const nextStart = total + next.offset - geom.plotWidth / v0.spacing;
 
         if (e.shiftKey || Math.abs(zoomStateRef.current.priceScaleMult - 1) > 0.02) {
           setPricePanOffset((prev) => prev + dy * 0.0025);
@@ -3136,28 +3170,25 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         Math.min(1, (x - chartGeometry.plotLeft) / chartGeometry.plotWidth)
       );
 
+      void cursorRatio;
       const total = processedCandles.length;
-      const currentSpan = view.left + view.right;
+      const pw = chartGeometry.plotWidth;
 
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 2) {
-        const barsShift = (e.deltaX / Math.max(1, chartGeometry.plotWidth)) * currentSpan * 0.8;
-        const left = Math.max(currentSpan * 0.3, Math.min(total + 5, view.left - barsShift));
-        setView({ left, right: currentSpan - left });
-        if (total - left < 30 && e.deltaX < 0) {
+        const offset = clampOffset(view.offset + e.deltaX / view.spacing, view.spacing, pw, total);
+        setView({ spacing: view.spacing, offset });
+        if (total + offset - pw / view.spacing < 30 && e.deltaX < 0) {
           loadOlderHistory();
         }
         return;
       }
 
-      // Приближение / отдаление вокруг точки под курсором
-      const zoomFactor = e.deltaY > 0 ? 1.15 : 0.87;
-      const newSpan = Math.max(MIN_VISIBLE_BARS, Math.min(MAX_VISIBLE_BARS, currentSpan * zoomFactor));
-      const anchor = currentSpan * cursorRatio - view.left; // позиция курсора в свечах относительно последней свечи
-      let left = newSpan * cursorRatio - anchor;
-      left = Math.max(newSpan * 0.3, Math.min(total + 5, left));
-      setView({ left, right: Math.min(newSpan * 0.7, newSpan - left) });
+      // Как в TradingView: колесо меняет ширину свечей, правый край (последняя свеча + отступ) остаётся на месте
+      const spacing = clampSpacing(view.spacing * (e.deltaY > 0 ? 0.88 : 1.14));
+      const offset = clampOffset(view.offset, spacing, pw, total);
+      setView({ spacing, offset });
 
-      if (total - left < 30 && e.deltaY > 0) {
+      if (total + offset - pw / spacing < 30 && e.deltaY > 0) {
         loadOlderHistory();
       }
     };
@@ -3185,28 +3216,26 @@ export const CandleChart: React.FC<CandleChartProps> = ({
 
   const handleZoomButton = (direction: 'in' | 'out' | 'all' | 'reset') => {
     const total = processedCandles.length;
+    const pw = chartGeometry.plotWidth;
     if (direction === 'all') {
-      setView({ left: total + 1, right: FUTURE_BARS });
+      // вся загруженная история в окне (свечи станут уже — как «уместить» в TradingView)
+      setView({ spacing: clampSpacing(pw / (total + FUTURE_BARS + 1)), offset: FUTURE_BARS });
       setPriceScaleMult(1);
       setPricePanOffset(0);
       loadOlderHistory();
       return;
     }
     if (direction === 'reset') {
-      // к последней свече, ширину окна сохраняем
-      const span = Math.max(MIN_VISIBLE_BARS + FUTURE_BARS, view.left + view.right);
-      setView({ left: span - FUTURE_BARS, right: FUTURE_BARS });
+      // к последней свече, обычная ширина свечей
+      setView({ spacing: DEFAULT_BAR_SPACING, offset: FUTURE_BARS });
       setPriceScaleMult(1);
       setPricePanOffset(0);
       return;
     }
-    const span = view.left + view.right;
-    const nextSpan =
-      direction === 'in' ? Math.max(MIN_VISIBLE_BARS, span * 0.75) : Math.min(MAX_VISIBLE_BARS, span * 1.35);
-    const center = (view.right - view.left) / 2; // центр окна в свечах относительно последней свечи
-    const left = Math.max(nextSpan * 0.3, Math.min(total + 5, nextSpan / 2 - center));
-    setView({ left, right: Math.min(nextSpan * 0.7, nextSpan - left) });
-    if (total - left < 30 && direction === 'out') {
+    const spacing = clampSpacing(view.spacing * (direction === 'in' ? 1.3 : 1 / 1.3));
+    const offset = clampOffset(view.offset, spacing, pw, total);
+    setView({ spacing, offset });
+    if (total + offset - pw / spacing < 30 && direction === 'out') {
       loadOlderHistory();
     }
   };
@@ -3273,12 +3302,12 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       : currentMetric?.price || 0;
 
   // навигатор внизу: вся загруженная история + пустое место справа
-  const navDomain = Math.max(1, processedCandles.length + Math.max(FUTURE_BARS, view.right));
-  const navStart = Math.max(0, processedCandles.length - view.left);
-  const navSpan = Math.min(navDomain - navStart, view.left + view.right);
+  const navDomain = Math.max(1, processedCandles.length + Math.max(FUTURE_BARS, view.offset));
+  const navStart = Math.max(0, visibleSlice.startPos);
+  const navSpan = Math.min(navDomain - navStart, visibleSlice.startPos + visibleSlice.barsFit - navStart);
 
   const isScrolledAwayFromRealtime =
-    Math.abs(view.right - FUTURE_BARS) > 3 || Math.abs(pricePanOffset) > 0.01;
+    Math.abs(view.offset - FUTURE_BARS) > 3 || Math.abs(pricePanOffset) > 0.01;
 
   const activeIndicatorsCount = [
     plotConfig.showEma20,
@@ -4231,15 +4260,16 @@ export const CandleChart: React.FC<CandleChartProps> = ({
                 type="button"
                 onClick={() => {
                   const totalBars = processedCandles.length;
+                  const pw = chartGeometry.plotWidth;
                   if (rng.durationMs === 0) {
                     loadOlderHistory();
-                    setView({ left: totalBars + 1, right: FUTURE_BARS });
+                    setView({ spacing: clampSpacing(pw / (totalBars + FUTURE_BARS + 1)), offset: FUTURE_BARS });
                     return;
                   }
                   const tfMs = TIMEFRAME_MS[timeframe.toLowerCase()] || 3_600_000;
-                  const neededBars = Math.max(MIN_VISIBLE_BARS, Math.round(rng.durationMs / tfMs));
+                  const neededBars = Math.max(10, Math.round(rng.durationMs / tfMs));
                   if (neededBars >= totalBars) loadOlderHistory();
-                  setView({ left: neededBars, right: FUTURE_BARS });
+                  setView({ spacing: clampSpacing(pw / (neededBars + FUTURE_BARS)), offset: FUTURE_BARS });
                 }}
                 className="px-1.5 py-0.5 rounded hover:bg-[#1e222d] hover:text-white transition-colors"
               >
