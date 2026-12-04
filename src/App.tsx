@@ -307,6 +307,66 @@ export default function App() {
     }
   }, []);
 
+  // ===== Просмотр по аккаунтам (только владелец) =====
+  // Каждый аккаунт торгует сам по себе. Владелец выбирает, чьи сделки, график и баланс смотреть:
+  // конкретный аккаунт или «Все аккаунты». Выбор запоминается в браузере.
+  const [viewAccountId, setViewAccountId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('scalpbot_view_account') || '';
+    } catch {
+      return '';
+    }
+  });
+  useEffect(() => {
+    try {
+      if (viewAccountId) localStorage.setItem('scalpbot_view_account', viewAccountId);
+    } catch {
+      /* ignore */
+    }
+  }, [viewAccountId]);
+  const viewableAccounts = useMemo(() => accounts.filter((a) => a.enabled), [accounts]);
+  const showAccountSwitcher = authState.role === 'owner' && viewableAccounts.length > 1;
+  const viewAccount = useMemo(() => {
+    if (!showAccountSwitcher || viewAccountId === 'all') return null;
+    return viewableAccounts.find((a) => a.id === viewAccountId) || viewableAccounts[0] || null;
+  }, [showAccountSwitcher, viewAccountId, viewableAccounts]);
+  const tradeInView = useCallback(
+    (t: FreqtradeTrade) =>
+      !viewAccount ||
+      t.account_id === viewAccount.id ||
+      // сделки основного аккаунта сервер помечает как 'master' (или без аккаунта) — различаем по бирже
+      ((!t.account_id || t.account_id === 'master') && String(t.exchange || '').toLowerCase() === viewAccount.exchange),
+    [viewAccount]
+  );
+  const viewOpenTrades = useMemo(
+    () => (viewAccount ? openTrades.filter(tradeInView) : openTrades),
+    [viewAccount, openTrades, tradeInView]
+  );
+  const viewClosedTrades = useMemo(
+    () => (viewAccount ? closedTrades.filter(tradeInView) : closedTrades),
+    [viewAccount, closedTrades, tradeInView]
+  );
+  const viewBalance = useMemo<BalanceResponse | null>(() => {
+    if (!viewAccount) return balance;
+    const wallet = Number(viewAccount.wallet_balance_usdt ?? viewAccount.balance_usdt ?? 0);
+    const used = Number(viewAccount.used_margin_usdt || 0);
+    const upl = Number(viewAccount.unrealized_pnl || 0);
+    const closedPnl = viewClosedTrades.reduce((sum, t) => sum + (Number(t.profit_abs) || 0), 0);
+    return {
+      currencies: balance?.currencies || [],
+      total: wallet,
+      wallet_balance: wallet,
+      value: wallet,
+      unrealized_pnl: upl,
+      used_margin: used,
+      available_balance: Number(viewAccount.available_balance_usdt ?? Math.max(0, wallet - used)),
+      equity_balance: Number(viewAccount.equity_usdt ?? wallet + upl),
+      symbol: 'USDT',
+      starting_capital: Number((wallet - closedPnl).toFixed(2)),
+      starting_capital_ratio: 0,
+    };
+  }, [viewAccount, balance, viewClosedTrades]);
+
   const fetchAccounts = useCallback(async () => {
     try {
       const res = await fetch('/api/v1/accounts', {
@@ -915,6 +975,7 @@ export default function App() {
         fetchAccounts();
       } else {
         fetchBotState();
+        fetchAccounts();
       }
     }, 30000);
     return () => clearInterval(interval);
@@ -1631,6 +1692,23 @@ export default function App() {
               <span>Журнал</span>
             </button>
 
+            {showAccountSwitcher && (
+              <select
+                value={viewAccount ? viewAccount.id : 'all'}
+                onChange={(e) => setViewAccountId(e.target.value)}
+                title="Чьи сделки, график и баланс показывать"
+                className="ml-1 max-w-[220px] px-2 py-0.5 rounded bg-[#252a32] hover:bg-[#2f3640] border border-[#343a44] text-[11px] text-[#e2e8f0] outline-none cursor-pointer"
+              >
+                {viewableAccounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name} · {a.exchange === 'binance' ? 'Binance' : a.exchange === 'bybit' ? 'Bybit' : a.exchange}
+                    {a.network_label && /test|demo/i.test(a.network_label) ? (/demo/i.test(a.network_label) ? ' Demo' : ' Testnet') : ''}
+                  </option>
+                ))}
+                <option value="all">Все аккаунты</option>
+              </select>
+            )}
+
             {authState.role === 'owner' && (
               <button
                 type="button"
@@ -1795,11 +1873,11 @@ export default function App() {
             strategy={strategy}
             exchangeSource={dataframe?.exchange_source}
             candles={parsedCandles}
-            openTrades={openTrades}
-            closedTrades={closedTrades}
+            openTrades={viewOpenTrades}
+            closedTrades={viewClosedTrades}
             botLevels={botLevels}
             drawings={drawings}
-            balance={balance}
+            balance={viewBalance}
             whitelist={whitelist}
             blacklist={blacklist}
             performance={performance}
@@ -1840,10 +1918,10 @@ export default function App() {
         {/* ВКЛАДКА 2: Дашборд */}
         {activeRoute === 'dashboard' && (
           <DashboardView
-            openTrades={openTrades}
-            closedTrades={closedTrades}
-            accounts={accounts}
-            balance={balance}
+            openTrades={viewOpenTrades}
+            closedTrades={viewClosedTrades}
+            accounts={viewAccount ? [viewAccount] : accounts}
+            balance={viewBalance}
             botConfig={botConfig}
             daily={daily}
             isOwner={authState.role === 'owner'}
@@ -1869,7 +1947,7 @@ export default function App() {
               strategy={strategy}
               exchangeSource={dataframe?.exchange_source}
               candles={parsedCandles}
-              trades={[...openTrades, ...closedTrades]}
+              trades={[...viewOpenTrades, ...viewClosedTrades]}
               botLevels={botLevels}
               drawings={drawings}
               plotConfig={plotConfig}
