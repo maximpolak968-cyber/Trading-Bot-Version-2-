@@ -2278,14 +2278,16 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         legend.push({ t: `BB ${indParams.bbLen}, ${indParams.bbMult} ${fv(indicators.bbUpper[gi])} / ${fv(indicators.bbMid[gi])} / ${fv(indicators.bbLower[gi])}`, c: '#06b6d4' });
       if (plotConfig.showVwap) legend.push({ t: `VWAP ${fv(indicators.vwap[gi])}`, c: '#eab308' });
       if (legend.length > 0) {
+        // под кнопками ПРОДАТЬ / КУПИТЬ, если они показаны, иначе сразу под строкой OHLC
+        const ly = plotConfig.showQuickOrderButtons !== false && onQuickOrderFromChart ? plotTop + 72 : plotTop + 30;
         ctx.font = '10.5px monospace';
         let lx = plotLeft + 10;
         const lw = legend.reduce((s, l) => s + ctx.measureText(l.t).width + 14, 0);
         ctx.fillStyle = 'rgba(19, 23, 34, 0.8)';
-        ctx.fillRect(plotLeft + 4, plotTop + 27, lw + 6, 17);
+        ctx.fillRect(plotLeft + 4, ly - 3, lw + 6, 17);
         for (const l of legend) {
           ctx.fillStyle = l.c;
-          ctx.fillText(l.t, lx, plotTop + 30);
+          ctx.fillText(l.t, lx, ly);
           lx += ctx.measureText(l.t).width + 14;
         }
       }
