@@ -220,6 +220,28 @@ function roundDraggedPrice(val: number): number {
   return Number(val.toFixed(6));
 }
 
+const EXIT_REASON_RU: Record<string, string> = {
+  hedge_both_legs_at_primary_target: 'обе ноги хеджа закрыты на цели',
+  exchange_ws_tp_sync: 'TP на бирже',
+  exchange_tp_closed_sync: 'закрыта на бирже (TP)',
+  roi_target_tp: 'цель по прибыли',
+  hedge_insurance_profit_harvest: 'фиксация прибыли страховки',
+  hedge_flat_corridor_exit: 'выход из боковика',
+  hedge_breakeven_profit: 'выход в безубыток',
+  trailed_breakeven_stop_profit: 'трейлинг-стоп в плюсе',
+  whipsaw_rehedge_stop: 'стоп повторного лока',
+  manual: 'вручную',
+  force_exit: 'принудительно',
+};
+
+function formatDurationMs(ms: number): string {
+  const m = Math.max(0, Math.round(ms / 60_000));
+  const d = Math.floor(m / 1440);
+  const h = Math.floor((m % 1440) / 60);
+  const mm = m % 60;
+  return d > 0 ? `${d} д ${h} ч` : h > 0 ? `${h} ч ${mm} мин` : `${mm} мин`;
+}
+
 function formatCountdown(msRemaining: number): string {
   const totalSec = Math.max(0, Math.floor(msRemaining / 1000));
   const hrs = Math.floor(totalSec / 3600);
@@ -1404,6 +1426,143 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       }
     }
 
+    // 7b. ИСТОРИЯ ЗАКРЫТЫХ СДЕЛОК: вход ▲ (лонг) / ▼ (шорт), доливки ●, выход ■ и линия вход → выход
+    //     (зелёная — сделка в плюсе, красная — в минусе). Наведение — подсказка с PnL по бирже.
+    let histHover: { t: FreqtradeTrade; x: number; y: number } | null = null;
+    if (plotConfig.showTradeHistory !== false && items.length > 0) {
+      const firstTs = items[0].timestamp;
+      const lastTs = items[items.length - 1].timestamp + tfMs;
+      const closedHere = trades.filter(
+        (t) =>
+          !t.is_open &&
+          t.pair === pair &&
+          t.open_timestamp > 0 &&
+          (t.close_timestamp || 0) > 0 &&
+          (t.close_rate || 0) > 0 &&
+          (t.close_timestamp || 0) >= firstTs &&
+          t.open_timestamp <= lastTs
+      );
+      type HistGeom = {
+        t: FreqtradeTrade;
+        ex: number;
+        ey: number;
+        adds: Array<{ x: number; y: number }>;
+        xx: number;
+        xy: number;
+      };
+      const geoms: HistGeom[] = closedHere.map((t) => {
+        const orders = Array.isArray(t.orders) ? [...t.orders].sort((a, b) => a.timestamp - b.timestamp) : [];
+        const first = orders.find((o) => o.step === 0);
+        const entryPx = t.initial_open_rate || first?.price || t.open_rate;
+        return {
+          t,
+          ex: timestampToX(first?.timestamp || t.open_timestamp),
+          ey: priceToY(entryPx),
+          adds: orders
+            .filter((o) => o.step > 0 && o.price > 0 && o.timestamp > 0)
+            .map((o) => ({ x: timestampToX(o.timestamp), y: priceToY(o.price) })),
+          xx: timestampToX(t.close_timestamp || 0),
+          xy: priceToY(t.close_rate || 0),
+        };
+      });
+      // ближайшая к курсору отметка или линия
+      if (mousePos && mousePos.x >= plotLeft && mousePos.x <= plotRight && mousePos.y >= plotTop && mousePos.y <= plotBottom) {
+        let best = 9;
+        for (const g of geoms) {
+          const pts = [{ x: g.ex, y: g.ey }, { x: g.xx, y: g.xy }, ...g.adds];
+          for (const p of pts) {
+            const dd = Math.hypot(p.x - mousePos.x, p.y - mousePos.y);
+            if (dd < best) {
+              best = dd;
+              histHover = { t: g.t, x: p.x, y: p.y };
+            }
+          }
+          const vx = g.xx - g.ex;
+          const vy = g.xy - g.ey;
+          const len2 = vx * vx + vy * vy;
+          if (len2 > 1) {
+            const k = Math.max(0, Math.min(1, ((mousePos.x - g.ex) * vx + (mousePos.y - g.ey) * vy) / len2));
+            const dd = Math.hypot(g.ex + k * vx - mousePos.x, g.ey + k * vy - mousePos.y);
+            if (dd < Math.min(best, 4)) {
+              best = dd;
+              histHover = { t: g.t, x: mousePos.x, y: mousePos.y };
+            }
+          }
+        }
+      }
+      const hovT = histHover?.t;
+      const isHot = (t: FreqtradeTrade) =>
+        !!hovT && (t.trade_id === hovT.trade_id || (!!hovT.campaign_id && t.campaign_id === hovT.campaign_id));
+      const showLabels = geoms.length <= 14;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft, plotTop, plotRight - plotLeft, plotBottom - plotTop);
+      ctx.clip();
+      for (const g of geoms) {
+        const hot = isHot(g.t);
+        const win = (g.t.profit_abs || 0) >= 0;
+        const pnlColor = win ? '#26a69a' : '#ef5350';
+        const sideColor = g.t.is_short ? '#ec4899' : '#3b82f6';
+        ctx.globalAlpha = hovT && !hot ? 0.35 : 1;
+        // линия вход → выход
+        ctx.strokeStyle = pnlColor;
+        ctx.lineWidth = hot ? 2 : 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(g.ex, g.ey);
+        ctx.lineTo(g.xx, g.xy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // вход: стрелка в сторону сделки
+        const s = hot ? 7 : 5.5;
+        ctx.fillStyle = sideColor;
+        ctx.beginPath();
+        if (g.t.is_short) {
+          ctx.moveTo(g.ex, g.ey);
+          ctx.lineTo(g.ex - s, g.ey - s * 1.5);
+          ctx.lineTo(g.ex + s, g.ey - s * 1.5);
+        } else {
+          ctx.moveTo(g.ex, g.ey);
+          ctx.lineTo(g.ex - s, g.ey + s * 1.5);
+          ctx.lineTo(g.ex + s, g.ey + s * 1.5);
+        }
+        ctx.closePath();
+        ctx.fill();
+        // доливки
+        for (const a of g.adds) {
+          ctx.beginPath();
+          ctx.arc(a.x, a.y, hot ? 4 : 3, 0, Math.PI * 2);
+          ctx.fillStyle = sideColor;
+          ctx.fill();
+          ctx.strokeStyle = '#131722';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        }
+        // выход
+        const q = hot ? 5 : 4;
+        ctx.fillStyle = pnlColor;
+        ctx.fillRect(g.xx - q, g.xy - q, q * 2, q * 2);
+        ctx.strokeStyle = '#131722';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(g.xx - q, g.xy - q, q * 2, q * 2);
+        if (showLabels || hot) {
+          const pnl = g.t.profit_abs || 0;
+          const txt = `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}$`;
+          ctx.font = `${hot ? 'bold ' : ''}10px monospace`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const above = g.t.is_short ? !win : win;
+          const ty = g.xy + (above ? -12 : 12);
+          const tw = ctx.measureText(txt).width + 6;
+          ctx.fillStyle = 'rgba(19, 23, 34, 0.85)';
+          ctx.fillRect(g.xx - tw / 2, ty - 7, tw, 14);
+          ctx.fillStyle = pnlColor;
+          ctx.fillText(txt, g.xx, ty);
+        }
+      }
+      ctx.restore();
+    }
+
     // 8. TRADINGVIEW / BYBIT HORIZONTAL LEVELS & DRAGGABLE TARGETS + DELETE [×] HIT BOXES
     const nextDraggableTargets: DraggableLevelTarget[] = [];
     const nextDeleteHitBoxes: CanvasDeleteHitBox[] = [];
@@ -2393,6 +2552,72 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       ctx.fillStyle = '#f8fafc';
       ctx.textAlign = 'center';
       ctx.fillText(dateTag, cx, subBottom + 11);
+      ctx.restore();
+    }
+
+    // Подсказка по закрытой сделке под курсором
+    if (histHover) {
+      const t = histHover.t;
+      const pnl = t.profit_abs || 0;
+      const pct = t.profit_pct || 0;
+      const fromExchange = typeof t.exchange_realized_pnl === 'number';
+      const entryPx = t.initial_open_rate || t.orders?.find((o) => o.step === 0)?.price || t.open_rate;
+      const adds = Array.isArray(t.orders) ? t.orders.filter((o) => o.step > 0).length : t.dca_count || 0;
+      const utc = (ms: number) => new Date(ms).toISOString().slice(5, 16).replace('T', ' ');
+      const partner =
+        t.campaign_id && t.campaign_id.startsWith('hedge')
+          ? trades.find((o) => o.trade_id !== t.trade_id && o.campaign_id === t.campaign_id && !o.is_open)
+          : undefined;
+      const lines: Array<{ text: string; color?: string; bold?: boolean }> = [
+        {
+          text: `#${t.trade_id} ${pair.split('/')[0]} ${t.is_short ? 'ШОРТ' : 'ЛОНГ'}${t.campaign_id?.startsWith('hedge') ? ' · хедж-пара' : ''}`,
+          color: t.is_short ? '#f472b6' : '#60a5fa',
+          bold: true,
+        },
+        { text: `Вход ${formatAxisPrice(entryPx)} → выход ${formatAxisPrice(t.close_rate || 0)}` },
+      ];
+      if (adds > 0) lines.push({ text: `Доливок: ${adds}, средняя ${formatAxisPrice(t.open_rate)}` });
+      lines.push({
+        text: `PnL: ${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)}$ (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}% на маржу)`,
+        color: pnl >= 0 ? '#26a69a' : '#ef5350',
+        bold: true,
+      });
+      lines.push({
+        text: fromExchange ? `по бирже, комиссии ${(t.fee_total || 0).toFixed(2)}$` : `расчёт сайта, комиссии ${(t.fee_total || 0).toFixed(2)}$`,
+        color: '#9ca3af',
+      });
+      if (partner) {
+        const sum = pnl + (partner.profit_abs || 0);
+        lines.push({
+          text: `Вместе со второй ногой (#${partner.trade_id}): ${sum >= 0 ? '+' : ''}${sum.toFixed(2)}$`,
+          color: sum >= 0 ? '#26a69a' : '#ef5350',
+        });
+      }
+      if (t.exit_reason) lines.push({ text: `Выход: ${EXIT_REASON_RU[t.exit_reason] || t.exit_reason}`, color: '#cfd6df' });
+      lines.push({
+        text: `${utc(t.open_timestamp)} → ${utc(t.close_timestamp || 0)} UTC · ${formatDurationMs((t.close_timestamp || 0) - t.open_timestamp)}`,
+        color: '#9ca3af',
+      });
+      ctx.save();
+      ctx.font = '11px monospace';
+      const boxW = Math.max(...lines.map((l) => ctx.measureText(l.text).width)) + 16;
+      const boxH = lines.length * 15 + 10;
+      let bx = histHover.x + 14;
+      let by = histHover.y - boxH / 2;
+      if (bx + boxW > plotRight - 4) bx = histHover.x - 14 - boxW;
+      by = Math.max(plotTop + 4, Math.min(by, subBottom - boxH - 4));
+      ctx.fillStyle = 'rgba(30, 34, 45, 0.97)';
+      ctx.strokeStyle = '#363a45';
+      ctx.lineWidth = 1;
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.strokeRect(bx + 0.5, by + 0.5, boxW - 1, boxH - 1);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      lines.forEach((l, i) => {
+        ctx.font = `${l.bold ? 'bold ' : ''}11px monospace`;
+        ctx.fillStyle = l.color || '#e2e8f0';
+        ctx.fillText(l.text, bx + 8, by + 6 + i * 15);
+      });
       ctx.restore();
     }
   }, [
@@ -3574,6 +3799,20 @@ export const CandleChart: React.FC<CandleChartProps> = ({
           >
             <span className="w-2 h-2 rounded-full bg-[#10b981] inline-block" />
             <span>LVL</span>
+          </button>
+
+          <button
+            type="button"
+            title="История закрытых сделок на графике: вход ▲/▼, доливки ●, выход ■, PnL по бирже (наведите на отметку)"
+            onClick={() =>
+              onChangePlotConfig({ ...plotConfig, showTradeHistory: plotConfig.showTradeHistory === false })
+            }
+            className={`inline-flex items-center gap-1 ${
+              plotConfig.showTradeHistory !== false ? 'text-[#e2e8f0]' : 'text-[#6c757d] line-through'
+            }`}
+          >
+            <span className="w-2 h-2 bg-[#26a69a] inline-block" />
+            <span>ИСТ</span>
           </button>
 
           <label
