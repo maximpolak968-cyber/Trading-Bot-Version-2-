@@ -6856,6 +6856,16 @@ async function startServer() {
     }
   }, 8_000);
 
+  // Раз в час: точный PnL закрытых сделок за 7 дней по исполнениям Binance (realizedPnl − комиссии)
+  setInterval(() => {
+    reconcileClosedTradesWithFills(7, true)
+      .then(({ rows }) => {
+        const fixed = rows.filter((r) => r.status === 'исправлено').length;
+        if (fixed > 0) { console.info(`[pnl-sync] исправлено по бирже: ${fixed}`); scheduleScopeStateSync('owner'); }
+      })
+      .catch((err) => console.error('pnl sync error:', err));
+  }, 3_600_000);
+
   // Бумажный скальпинг 1H: проверка раз в 5 минут, работа — раз в час после закрытия свечи
   setInterval(() => {
     runPaperScalpCycle().catch((err) => console.error('paper scalp error:', err));
