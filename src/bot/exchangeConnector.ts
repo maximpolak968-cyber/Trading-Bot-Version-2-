@@ -2897,7 +2897,9 @@ export async function testExchangeConnection(
       liveBybitWs.exchange === 'bybit' &&
       liveBybitWs.wsConnected &&
       isPrivateWsStreamOpen('bybit', cleanKey) &&
-      Date.now() - liveBybitWs.lastRestBootstrapAt < 90_000
+      Date.now() - liveBybitWs.lastRestBootstrapAt < 90_000 &&
+      // как и для Binance: баланс из потока сверяем с REST не реже раза в 5 минут
+      Date.now() - (liveBybitWs.lastAccountRestAt || 0) < 300_000
     ) {
       const msg = `Успешно подключено к ${liveBybitWs.networkLabel} [WebSocket Live] (Пинг: 1 мс | Баланс: ${liveBybitWs.walletBalanceUsdt.toFixed(2)} USDT | Плавающий PnL: ${liveBybitWs.unrealizedPnlUsdt >= 0 ? '+' : ''}${liveBybitWs.unrealizedPnlUsdt.toFixed(2)} USDT | Открытых позиций: ${liveBybitWs.positions.length})`;
       return {
@@ -3027,23 +3029,26 @@ export async function testExchangeConnection(
             const sumStableWallet = stableCoins.reduce((s: number, c: any) => s + Number(c.walletBalance || 0), 0);
             const sumStableUpl = stableCoins.reduce((s: number, c: any) => s + Number(c.unrealisedPnl || 0), 0);
             const sumStableIm = stableCoins.reduce((s: number, c: any) => s + Number(c.totalPositionIM || 0), 0);
-            const usdtWallet = Number(
-              acc.totalWalletBalance || sumStableWallet || usdt?.walletBalance || usdt?.equity || acc.totalEquity || 0
-            );
-            const usdtUnrealized = Number(
-              acc.totalPerpUPL ?? (stableCoins.length > 0 ? sumStableUpl : 0)
-            );
-            const usdtEquity = Number(
-              acc.totalEquity || usdt?.equity || usdtWallet + usdtUnrealized
-            );
-            const usdtUsedMargin = Number(
-              acc.totalInitialMargin || sumStableIm || usdt?.totalPositionIM || 0
-            );
-            const usdtAvail = Number(
-              acc.totalAvailableBalance ||
-                usdt?.availableToWithdraw ||
-                Math.max(0, usdtWallet - usdtUsedMargin)
-            );
+            // Баланс считаем ТОЛЬКО по USDT (бот торгует USDT-фьючерсами). totalWalletBalance / totalEquity единого
+            // аккаунта — сумма ВСЕХ монет в долларах (USDC, BTC, ETH…): на демо-счёте это ~200 тыс. вместо 50 тыс. USDT,
+            // и ставка 0,5% от баланса получалась в 4 раза больше задуманной. Старая формула — только если USDT на счёте нет.
+            const num = (v: any) => (v === undefined || v === null || String(v).trim() === '' ? NaN : Number(v));
+            const usdtOnly = !!usdt && Number.isFinite(num(usdt.walletBalance));
+            const usdtWallet = usdtOnly
+              ? num(usdt.walletBalance)
+              : Number(acc.totalWalletBalance || sumStableWallet || usdt?.equity || acc.totalEquity || 0);
+            const usdtUnrealized = usdtOnly
+              ? Number(num(usdt.unrealisedPnl) || 0)
+              : Number(acc.totalPerpUPL ?? (stableCoins.length > 0 ? sumStableUpl : 0));
+            const usdtEquity = usdtOnly
+              ? Number(num(usdt.equity) || usdtWallet + usdtUnrealized)
+              : Number(acc.totalEquity || usdtWallet + usdtUnrealized);
+            const usdtUsedMargin = usdtOnly
+              ? Number(num(usdt.totalPositionIM) || 0) + Number(num(usdt.totalOrderIM) || 0)
+              : Number(acc.totalInitialMargin || sumStableIm || 0);
+            const usdtAvail = usdtOnly
+              ? Math.max(0, usdtWallet - usdtUsedMargin)
+              : Number(acc.totalAvailableBalance || Math.max(0, usdtWallet - usdtUsedMargin));
             return {
               walletBal: Number.isFinite(usdtWallet) ? usdtWallet : 0,
               equity: Number.isFinite(usdtEquity) ? usdtEquity : 0,
@@ -3248,6 +3253,7 @@ export async function testExchangeConnection(
               availableBalanceUsdt: Number(finalAvail.toFixed(2)),
               usedMarginUsdt: Number(resolvedUsedMargin.toFixed(2)),
               canTrade: true,
+              lastAccountRestAt: Date.now(),
               positions: bybitPosFetchOk ? parsedBybitPositions : prevBybitWs?.positions || [],
               closedPnl: prevBybitWs?.closedPnl || [],
               wsConnected: isPrivateWsStreamOpen('bybit', cleanKey),
