@@ -4414,6 +4414,78 @@ export async function fetchExchangeOpenPositions(
  * OKX V5 (/api/v5/account/positions-history), Bitget V2 (/api/v2/mix/position/history-position),
  * BingX V2 (/openApi/swap/v2/trade/allOrders).
  */
+export interface BinanceFill {
+  id: number;
+  orderId: string;
+  time: number;
+  side: string; // BUY / SELL
+  positionSide: string; // LONG / SHORT / BOTH
+  price: number;
+  qty: number;
+  realizedPnl: number;
+  commission: number;
+  commissionAsset: string;
+}
+
+/** Все исполнения (userTrades) по символу за период. Binance отдаёт не больше 7 суток за запрос — идём окнами. */
+export async function fetchBinanceFills(
+  creds: ExchangeCredentials,
+  symbol: string,
+  startTime: number,
+  endTime: number
+): Promise<{ success: boolean; fills: BinanceFill[]; error?: string }> {
+  const cleanKey = sanitizeCredentialString(creds.apiKey);
+  const cleanSecret = sanitizeCredentialString(creds.apiSecret);
+  if (creds.exchange !== 'binance' || !cleanKey || !cleanSecret || isSimulatedTestApiKey(cleanKey)) {
+    return { success: false, fills: [], error: 'not a real binance account' };
+  }
+  const sym = pairToCleanSymbol(symbol);
+  const WEEK = 7 * 24 * 3_600_000 - 1000;
+  let lastErr = '';
+  for (const baseUrl of getBinanceCandidateHosts(cleanKey, creds.isTestnet)) {
+    if (isBinanceHostRateLimited(baseUrl).limited) continue;
+    const fills = new Map<number, BinanceFill>();
+    let ok = true;
+    for (let from = startTime; from < endTime && ok; from += WEEK) {
+      const to = Math.min(endTime, from + WEEK);
+      let cursor = from;
+      for (let page = 0; page < 10; page++) {
+        const ts = await getBinanceTimestamp(false, baseUrl);
+        const q = `symbol=${sym}&startTime=${cursor}&endTime=${to}&limit=1000&timestamp=${ts}&recvWindow=10000`;
+        const res = await makeHttpsRequest(`${baseUrl}/fapi/v1/userTrades?${q}&signature=${signBinanceFuturesQuery(q, cleanSecret)}`, {
+          method: 'GET',
+          headers: { 'X-MBX-APIKEY': cleanKey },
+          timeoutMs: 8000,
+        });
+        if (res.statusCode !== 200) { ok = false; lastErr = `${res.statusCode} ${String(res.data).slice(0, 120)}`; break; }
+        const arr = JSON.parse(res.data);
+        if (!Array.isArray(arr)) { ok = false; lastErr = 'bad response'; break; }
+        for (const t of arr) {
+          fills.set(Number(t.id), {
+            id: Number(t.id),
+            orderId: String(t.orderId),
+            time: Number(t.time),
+            side: String(t.side || '').toUpperCase(),
+            positionSide: String(t.positionSide || 'BOTH').toUpperCase(),
+            price: Number(t.price || 0),
+            qty: Math.abs(Number(t.qty || 0)),
+            realizedPnl: Number(t.realizedPnl || 0),
+            commission: Math.abs(Number(t.commission || 0)),
+            commissionAsset: String(t.commissionAsset || '').toUpperCase(),
+          });
+        }
+        if (arr.length < 1000) break;
+        cursor = Math.max(...arr.map((t: any) => Number(t.time))) + 1;
+      }
+    }
+    if (ok) {
+      binanceHostCache.set(cleanKey, baseUrl);
+      return { success: true, fills: [...fills.values()].sort((a, b) => a.time - b.time) };
+    }
+  }
+  return { success: false, fills: [], error: lastErr || 'no host' };
+}
+
 export async function fetchExchangeClosedPnl(
   creds: ExchangeCredentials,
   limit = 50,

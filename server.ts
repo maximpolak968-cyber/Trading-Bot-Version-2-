@@ -57,6 +57,7 @@ import {
   getExchangeTakerFeeRate,
   fetchExchangeOpenPositions,
   fetchExchangeClosedPnl,
+  fetchBinanceFills,
   ensureExchangeHedgeMode,
   isPairTradableOnExchange,
   isBinanceHostRateLimited,
@@ -3956,6 +3957,81 @@ async function syncPositionsAndHistoryFromExchanges(
   }
 }
 
+/**
+ * Сверка закрытых сделок с исполнениями Binance: для каждой сделки берём все исполнения её стороны (LONG/SHORT в хедж-режиме)
+ * за время жизни сделки и считаем точный итог = сумма realizedPnl − все комиссии. apply=true — записываем в сделку.
+ * Сделки, у которых в то же время по той же монете и стороне была другая сделка этого аккаунта, не трогаем (нельзя разделить).
+ */
+type PnlAuditRow = {
+  trade_id: number; pair: string; side: 'L' | 'S'; account: string; close_date: string; exit_reason: string;
+  site_pnl: number; exchange_pnl: number | null; diff: number | null; fees: number | null; fills: number; status: string;
+};
+async function reconcileClosedTradesWithFills(days: number, apply: boolean): Promise<{ rows: PnlAuditRow[]; errors: string[] }> {
+  const rows: PnlAuditRow[] = [];
+  const errors: string[] = [];
+  const since = Date.now() - days * 86_400_000;
+  for (const acc of exchangeAccountsStore) {
+    if (acc.exchange !== 'binance' || isSimulatedTestApiKey(acc.api_key_raw)) continue;
+    const creds = getAccountCredentialsFromStore(acc);
+    if (!creds) continue;
+    const scopeId = getTargetAccountIdForRecord(acc);
+    const accTrades = tradesStore.filter((t) => t.exchange === 'binance' && tradeMatchesAccount(t, acc, scopeId));
+    const closed = accTrades.filter((t) => !t.is_open && (t.close_timestamp || 0) >= since && (t.open_timestamp || 0) > 0);
+    const byPair = new Map<string, FreqtradeTrade[]>();
+    for (const t of closed) byPair.set(t.pair, [...(byPair.get(t.pair) || []), t]);
+    for (const [pair, list] of byPair) {
+      const start = Math.min(...list.map((t) => t.open_timestamp!)) - 120_000;
+      const end = Math.min(Date.now(), Math.max(...list.map((t) => t.close_timestamp!)) + 600_000);
+      const res = await fetchBinanceFills(creds, pair, start, end).catch((e) => ({ success: false, fills: [], error: String(e) }));
+      if (!res.success) { errors.push(`${acc.name || acc.id} ${pair}: ${(res as any).error || 'error'}`); continue; }
+      for (const t of list) {
+        const side = t.is_short ? 'SHORT' : 'LONG';
+        const from = t.open_timestamp! - 60_000;
+        const to = t.close_timestamp! + 300_000;
+        const row: PnlAuditRow = {
+          trade_id: t.trade_id, pair, side: t.is_short ? 'S' : 'L', account: acc.name || acc.id, close_date: t.close_date || '',
+          exit_reason: t.exit_reason || '', site_pnl: Number((t.profit_abs || 0).toFixed(4)), exchange_pnl: null, diff: null, fees: null, fills: 0, status: '',
+        };
+        // другая сделка этого аккаунта по той же монете и стороне, пересекающаяся по времени, — исполнения не разделить
+        const overlap = accTrades.some(
+          (o) => o.trade_id !== t.trade_id && o.pair === pair && !!o.is_short === !!t.is_short &&
+            (o.open_timestamp || 0) - 60_000 < to && (o.is_open ? Date.now() : (o.close_timestamp || 0) + 300_000) > from
+        );
+        const fills = res.fills.filter((f) => f.positionSide === side && f.time >= from && f.time <= to);
+        row.fills = fills.length;
+        if (res.fills.some((f) => f.positionSide === 'BOTH' && f.time >= from && f.time <= to)) row.status = 'one-way режим — пропущено';
+        else if (overlap) row.status = 'пересекается с другой сделкой — пропущено';
+        else if (!fills.some((f) => Math.abs(f.realizedPnl) > 1e-9)) row.status = 'нет закрывающих исполнений';
+        else if (fills.some((f) => f.commission > 0 && f.commissionAsset !== 'USDT')) row.status = 'комиссия не в USDT — пропущено';
+        else {
+          const gross = fills.reduce((s, f) => s + f.realizedPnl, 0);
+          const feeOpen = fills.filter((f) => Math.abs(f.realizedPnl) <= 1e-9).reduce((s, f) => s + f.commission, 0);
+          const feeClose = fills.filter((f) => Math.abs(f.realizedPnl) > 1e-9).reduce((s, f) => s + f.commission, 0);
+          const net = Number((gross - feeOpen - feeClose).toFixed(4));
+          row.exchange_pnl = net;
+          row.fees = Number((feeOpen + feeClose).toFixed(4));
+          row.diff = Number((row.site_pnl - net).toFixed(4));
+          row.status = 'ok';
+          if (apply && Math.abs(row.diff) >= 0.01) {
+            t.exchange_realized_pnl = net;
+            t.fee_open = Number(feeOpen.toFixed(4));
+            t.fee_close = Number(feeClose.toFixed(4));
+            t.fee_total = Number((feeOpen + feeClose).toFixed(4));
+            const note = String(t.plan_notes || '').trim();
+            if (!note.includes('[EXCHANGE_FILLS_RECONCILED]')) t.plan_notes = `${note ? `${note} ` : ''}[EXCHANGE_FILLS_RECONCILED]`;
+            recalculateTradeMetrics(t, false);
+            sqliteDb.upsertTrade(t);
+            row.status = 'исправлено';
+          }
+        }
+        rows.push(row);
+      }
+    }
+  }
+  rows.sort((a, b) => (b.close_date || '').localeCompare(a.close_date || ''));
+  return { rows, errors };
+}
+
 let exchangeSyncInFlight: Promise<void> | null = null;
 const lastSyncErrorLogByAcc = new Map<string, { msg: string; ts: number }>();
 
@@ -6805,6 +6881,31 @@ async function startServer() {
   });
 
   // Бумажный скальпинг 1H: открытые и закрытые бумажные позиции, итоги (только владелец)
+  // Сверка PnL закрытых сделок с исполнениями биржи (только владелец). ?days=30, ?apply=1 — записать точные цифры биржи
+  app.get('/api/v1/pnl_audit', async (req, res) => {
+    const auth = requireOwner(req, res);
+    if (!auth) return;
+    const days = Math.min(180, Math.max(1, Number(req.query.days) || 30));
+    const apply = req.query.apply === '1';
+    try {
+      const { rows, errors } = await reconcileClosedTradesWithFills(days, apply);
+      const okRows = rows.filter((r) => r.exchange_pnl !== null);
+      if (apply && rows.some((r) => r.status === 'исправлено')) scheduleScopeStateSync('owner');
+      res.json({
+        days,
+        applied: apply,
+        trades: rows.length,
+        matched: okRows.length,
+        site_total: Number(okRows.reduce((s, r) => s + r.site_pnl, 0).toFixed(2)),
+        exchange_total: Number(okRows.reduce((s, r) => s + (r.exchange_pnl || 0), 0).toFixed(2)),
+        rows,
+        errors,
+      });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
   app.get('/api/v1/paper_scalp', async (req, res) => {
     const auth = requireOwner(req, res);
     if (!auth) return;
