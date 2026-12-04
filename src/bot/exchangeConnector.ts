@@ -4418,6 +4418,56 @@ export interface BinanceFill {
 }
 
 /** Все исполнения (userTrades) по символу за период. Binance отдаёт не больше 7 суток за запрос — идём окнами. */
+/** Сырой ответ Binance по активам фьючерсного счёта — для проверки, откуда берётся баланс на сайте */
+export async function fetchBinanceAccountAssetsRaw(creds: ExchangeCredentials): Promise<any> {
+  const cleanKey = sanitizeCredentialString(creds.apiKey);
+  const cleanSecret = sanitizeCredentialString(creds.apiSecret);
+  if (creds.exchange !== 'binance' || !cleanKey || !cleanSecret) return { error: 'not binance' };
+  const out: any = { hosts: [] };
+  for (const baseUrl of getBinanceCandidateHosts(cleanKey, creds.isTestnet)) {
+    const get = async (path: string) => {
+      const ts = await getBinanceTimestamp(false, baseUrl);
+      const q = `timestamp=${ts}&recvWindow=10000`;
+      const r = await makeHttpsRequest(`${baseUrl}${path}?${q}&signature=${signBinanceFuturesQuery(q, cleanSecret)}`, {
+        method: 'GET',
+        headers: { 'X-MBX-APIKEY': cleanKey },
+        timeoutMs: 8000,
+      });
+      return r.statusCode === 200 ? JSON.parse(r.data) : { status: r.statusCode, body: String(r.data).slice(0, 200) };
+    };
+    try {
+      const acc = await get('/fapi/v2/account');
+      const multi = await get('/fapi/v1/multiAssetsMargin').catch((e) => String(e));
+      const pick = (a: any) => ({
+        asset: a.asset,
+        walletBalance: a.walletBalance,
+        unrealizedProfit: a.unrealizedProfit,
+        marginBalance: a.marginBalance,
+        availableBalance: a.availableBalance,
+        initialMargin: a.initialMargin,
+        crossWalletBalance: a.crossWalletBalance,
+      });
+      out.hosts.push({
+        host: baseUrl,
+        multiAssetsMargin: multi,
+        totals: acc && acc.totalWalletBalance !== undefined
+          ? {
+              totalWalletBalance: acc.totalWalletBalance,
+              totalUnrealizedProfit: acc.totalUnrealizedProfit,
+              totalMarginBalance: acc.totalMarginBalance,
+              availableBalance: acc.availableBalance,
+            }
+          : acc,
+        assets: Array.isArray(acc?.assets) ? acc.assets.filter((a: any) => Number(a.walletBalance) !== 0 || Number(a.marginBalance) !== 0).map(pick) : [],
+      });
+      break;
+    } catch (e: any) {
+      out.hosts.push({ host: baseUrl, error: String(e?.message || e) });
+    }
+  }
+  return out;
+}
+
 export async function fetchBinanceFills(
   creds: ExchangeCredentials,
   symbol: string,

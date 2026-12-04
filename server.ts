@@ -58,6 +58,7 @@ import {
   fetchExchangeOpenPositions,
   fetchExchangeClosedPnl,
   fetchBinanceFills,
+  fetchBinanceAccountAssetsRaw,
   ensureExchangeHedgeMode,
   isPairTradableOnExchange,
   isBinanceHostRateLimited,
@@ -6898,6 +6899,24 @@ async function startServer() {
 
   // Бумажный скальпинг 1H: открытые и закрытые бумажные позиции, итоги (только владелец)
   // Сверка PnL закрытых сделок с исполнениями биржи (только владелец). ?days=30, ?apply=1 — записать точные цифры биржи
+  // Проверка баланса: что именно Binance отдаёт по активам счёта и что из этого показывает сайт
+  app.get('/api/v1/balance_audit', async (req, res) => {
+    const auth = requireOwner(req, res);
+    if (!auth) return;
+    const result: any[] = [];
+    for (const acc of exchangeAccountsStore.filter((a) => a.enabled && a.exchange === 'binance')) {
+      const creds = getAccountCredentialsFromStore(acc);
+      if (!creds) continue;
+      result.push({
+        id: acc.id,
+        site_wallet_balance_usdt: acc.wallet_balance_usdt,
+        site_available_balance_usdt: acc.available_balance_usdt,
+        exchange: await fetchBinanceAccountAssetsRaw(creds).catch((e) => ({ error: String(e) })),
+      });
+    }
+    res.json(result);
+  });
+
   app.get('/api/v1/pnl_audit', async (req, res) => {
     const auth = requireOwner(req, res);
     if (!auth) return;
