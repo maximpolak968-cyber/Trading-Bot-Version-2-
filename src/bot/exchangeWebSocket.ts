@@ -39,6 +39,8 @@ export interface WsAccountLiveState {
   isTestnet: boolean;
   networkLabel: string;
   walletBalanceUsdt: number;
+  /** Когда баланс последний раз брался из REST /fapi/v2/account (а не из потока ACCOUNT_UPDATE) */
+  lastAccountRestAt?: number;
   unrealizedPnlUsdt: number;
   equityUsdt: number;
   availableBalanceUsdt: number;
@@ -1643,8 +1645,15 @@ export async function ensureBinancePrivateUserStream(
             // это только USDT. Иначе USDC на счёте прибавлялся к балансу, и баланс «прыгал» между значениями.
             const walletAssets = state.exchange === 'binance' ? ['USDT'] : state.walletAssets && state.walletAssets.length > 0 ? state.walletAssets : ['USDT'];
             const stableBals = msg.a.B.filter((b: any) => walletAssets.includes(b.a));
-            if (stableBals.length > 0) {
-              const totalWb = stableBals.reduce((sum: number, b: any) => sum + Number(b.wb || 0), 0);
+            // Один актив — одна запись. Если биржа прислала USDT дважды, раньше записи складывались и баланс
+            // на сайте становился ровно вдвое больше настоящего (13 555 вместо 6 777).
+            const byAsset = new Map<string, number>();
+            for (const b of stableBals) byAsset.set(String(b.a), Number(b.wb || 0));
+            if (byAsset.size !== stableBals.length) {
+              console.info(`[ws-balance] ACCOUNT_UPDATE: повтор актива в B, считаем один раз: ${JSON.stringify(stableBals)}`);
+            }
+            if (byAsset.size > 0) {
+              const totalWb = Array.from(byAsset.values()).reduce((sum, v) => sum + v, 0);
               if (totalWb >= 0) {
                 state.walletBalanceUsdt = Number(totalWb.toFixed(4));
               }
