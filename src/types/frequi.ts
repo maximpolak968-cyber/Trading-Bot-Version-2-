@@ -344,6 +344,8 @@ export interface PlotConfig {
   showRsi?: boolean;
   showMacd?: boolean;
   showAtr?: boolean;
+  /** История закрытых сделок на графике (вход, доливки, выход, PnL) */
+  showTradeHistory?: boolean;
   /** Логарифмическая шкала цены */
   logScale?: boolean;
   /** Доля высоты графика под нижние панели (RSI / MACD / ATR), 0.1–0.65 */
