@@ -482,6 +482,44 @@ async function ensureBinanceExchangeInfo(
  * Загружает и кэширует правила точности лотов Bybit V5 Linear (qtyStep, minOrderQty, minNotionalValue)
  * отдельно для каждого хоста (Mainnet api.bybit.com, Testnet api-testnet.bybit.com, Demo api-demo.bybit.com).
  */
+/**
+ * Минимальный объём одного ордера в USDT (с учётом минимального количества монет, шага лота и минимальной суммы ордера)
+ * для пары на бирже. Нужен, чтобы маленький счёт (от 100$) не открывал монеты, где минимальный ордер биржи
+ * намного больше задуманной ставки (например BTC: 0.001 BTC ≈ 65–100$ объёма).
+ */
+export async function getExchangeMinOrderNotionalUsdt(
+  exchange: string,
+  pair: string,
+  price: number,
+  isTestnet?: boolean
+): Promise<number> {
+  const symbol = String(pair || '').toUpperCase().split(':')[0].replace(/[^A-Z0-9]/g, '');
+  if (!(price > 0) || !symbol) return 5;
+  try {
+    if (exchange === 'binance') {
+      const host = isTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+      let meta = (await ensureBinanceExchangeInfo(host)).get(symbol);
+      if (!meta && isTestnet) meta = (await ensureBinanceExchangeInfo('https://fapi.binance.com')).get(symbol);
+      if (!meta) return 5;
+      const step = meta.stepSize > 0 ? meta.stepSize : 0.001;
+      const qty = Math.max(meta.minQty || step, (Math.max(5, meta.minNotional || 5) * 1.03) / price);
+      return Math.ceil(qty / step - 1e-9) * step * price;
+    }
+    if (exchange === 'bybit') {
+      // правила лотов у демо-счёта такие же, как у основного Bybit
+      let meta = (await ensureBybitInstrumentsInfo('https://api.bybit.com')).get(symbol);
+      if (!meta && isTestnet) meta = (await ensureBybitInstrumentsInfo('https://api-testnet.bybit.com')).get(symbol);
+      if (!meta) return 5;
+      const step = meta.qtyStep > 0 ? meta.qtyStep : 0.01;
+      const qty = Math.max(meta.minOrderQty || step, (Math.max(5, meta.minNotional || 5) * 1.03) / price);
+      return Math.ceil(qty / step - 1e-9) * step * price;
+    }
+  } catch {
+    // нет справочника — считаем стандартный минимум
+  }
+  return 5;
+}
+
 async function ensureBybitInstrumentsInfo(
   baseUrl = 'https://api.bybit.com',
   forceRefresh = false
