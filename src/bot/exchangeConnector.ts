@@ -5335,6 +5335,54 @@ export async function placeOrUpdateExchangeTakeProfitOrder(
         const side = params.isShort ? 'BUY' : 'SELL';
         const targetPosSide = params.isShort ? 'SHORT' : 'LONG';
 
+        // Если на бирже уже стоит ровно один тейк этой стороны по той же цене — ничего не трогаем.
+        // Раньше тейк снимался и ставился заново при каждой проверке (раз в минуту): на бирже он то пропадал, то появлялся.
+        try {
+          if (!isBinanceHostRateLimited(baseUrl).limited) {
+            const signedGet = async (path: string) => {
+              const ts = await getBinanceTimestamp(false, baseUrl);
+              const q = `symbol=${encodeURIComponent(symbol)}&timestamp=${ts}&recvWindow=10000`;
+              return makeHttpsRequest(`${baseUrl}${path}?${q}&signature=${signBinanceFuturesQuery(q, cleanSecret)}`, {
+                method: 'GET',
+                headers: { 'X-MBX-APIKEY': cleanKey },
+                timeoutMs: 5000,
+              });
+            };
+            const sideMatches = (o: any) => {
+              const ps = String(o.positionSide || '').toUpperCase();
+              if (dualSide && ps && ps !== 'BOTH') return ps === targetPosSide;
+              return String(o.side || '').toUpperCase() === side;
+            };
+            const isTpOrd = (o: any) => String(o.type || o.orderType || '').toUpperCase().includes('TAKE_PROFIT');
+            const [plainRes, algoRes] = await Promise.all([
+              signedGet('/fapi/v1/openOrders').catch(() => null),
+              signedGet('/fapi/v1/openAlgoOrders').catch(() => null),
+            ]);
+            if (plainRes?.statusCode === 200 && algoRes?.statusCode === 200) {
+              const plain = JSON.parse(plainRes.data);
+              const algoParsed = JSON.parse(algoRes.data);
+              const algo = Array.isArray(algoParsed) ? algoParsed : Array.isArray(algoParsed?.orders) ? algoParsed.orders : [];
+              const prices = [
+                ...(Array.isArray(plain) ? plain : []).filter((o: any) => isTpOrd(o) && sideMatches(o)).map((o: any) => Number(o.stopPrice || o.price || 0)),
+                ...algo.filter((o: any) => isTpOrd(o) && sideMatches(o)).map((o: any) => Number(o.triggerPrice || o.stopPrice || 0)),
+              ];
+              const want = Number(formattedTp);
+              if (prices.length === 1 && Math.abs(prices[0] - want) <= Math.max(1e-12, want * 1e-6)) {
+                binanceHostCache.set(cleanKey, baseUrl);
+                return {
+                  success: true,
+                  exchange: 'binance',
+                  symbol,
+                  take_profit_price: want,
+                  message: `ALREADY_SET: тейк ${formattedTp} уже стоит на бирже`,
+                };
+              }
+            }
+          }
+        } catch {
+          // не смогли проверить — ставим тейк как обычно
+        }
+
         // Отменяем старые открытые TP-ордера по этому символу/стороне перед установкой нового TP (иначе Binance даёт -4130 или дублирует ордер)
         try {
           if (!isBinanceHostRateLimited(baseUrl).limited) {

@@ -2991,7 +2991,7 @@ async function initializeBotTrades() {
 let lastExchangeBalanceSyncTs = 0;
 const accInitialPosSynced = new Set<string>();
 const lastExchangeTpCancelByTrade = new Map<number, number>();
-const lastExchangeTpEnsureByTrade = new Map<number, { tp: number; ts: number }>();
+const lastExchangeTpEnsureByTrade = new Map<number, { tp: number; ts: number; ok?: boolean }>();
 const missingFromExchangeCountByTrade = new Map<number, { count: number; firstMissingAt: number }>();
 
 function isOwnerAccountRecord(acc: ExchangeAccountRecord | undefined): boolean {
@@ -3519,15 +3519,15 @@ async function syncPositionsAndHistoryFromExchanges(
               Math.abs(exPosTp - existingOpen.take_profit_abs) / existingOpen.take_profit_abs > 0.002)
           ) {
             const prevEnsure = lastExchangeTpEnsureByTrade.get(existingOpen.trade_id);
+            // Binance не показывает тейк в данных позиции, поэтому проверяем его открытыми ордерами:
+            // тейк не менялся и в прошлый раз стоял — сверяемся раз в 5 минут, иначе — раз в минуту.
             const shouldEnsureNow =
               !prevEnsure ||
               Math.abs(prevEnsure.tp - existingOpen.take_profit_abs) > 1e-6 ||
-              Date.now() - prevEnsure.ts > 60_000;
+              Date.now() - prevEnsure.ts > (prevEnsure.ok ? 5 * 60_000 : 60_000);
             if (shouldEnsureNow) {
-              lastExchangeTpEnsureByTrade.set(existingOpen.trade_id, {
-                tp: existingOpen.take_profit_abs,
-                ts: Date.now(),
-              });
+              const ensureEntry = { tp: existingOpen.take_profit_abs, ts: Date.now(), ok: false };
+              lastExchangeTpEnsureByTrade.set(existingOpen.trade_id, ensureEntry);
               placeOrUpdateExchangeTakeProfitOrder(creds, {
                 pair: existingOpen.pair,
                 isShort: existingOpen.is_short,
@@ -3537,7 +3537,10 @@ async function syncPositionsAndHistoryFromExchanges(
                 .then((tpRes) => {
                   if (tpRes.success && tpRes.take_profit_price > 0) {
                     pos.take_profit = tpRes.take_profit_price;
+                    ensureEntry.ok = true;
                   }
+                  // тейк уже стоит — ничего не меняли, в лог не пишем
+                  if (tpRes.success && String(tpRes.message || '').startsWith('ALREADY_SET')) return;
                   // Результат установки тейка на бирже — в логи сервера (раньше ошибки молча терялись)
                   console.info(
                     `[tp-sync] ${existingOpen.pair} #${existingOpen.trade_id} ${existingOpen.is_short ? 'SHORT' : 'LONG'}: want=${existingOpen.take_profit_abs} ok=${tpRes.success} set=${tpRes.take_profit_price}${tpRes.message ? ` (${tpRes.message})` : ''}`
