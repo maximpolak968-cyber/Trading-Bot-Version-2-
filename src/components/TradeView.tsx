@@ -260,6 +260,12 @@ export const TradeView: React.FC<TradeViewProps> = ({
     () => [...openTrades, ...closedTrades],
     [openTrades, closedTrades]
   );
+  // Закрытые сделки: самые свежие закрытия сверху (сервер отдаёт их в произвольном порядке)
+  const closedTradesSorted = useMemo(() => {
+    const closeTs = (t: FreqtradeTrade) =>
+      Number(t.close_timestamp) || (t.close_date ? Date.parse(t.close_date.replace(' ', 'T') + 'Z') || 0 : 0);
+    return [...closedTrades].sort((a, b) => closeTs(b) - closeTs(a) || (b.trade_id || 0) - (a.trade_id || 0));
+  }, [closedTrades]);
 
   const financialSummary = useMemo(() => {
     const sanitizeTradeStake = (t: FreqtradeTrade): number => {
@@ -1092,7 +1098,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                           </td>
                         </tr>
                       ) : (
-                        closedTrades.map((trade) => {
+                        closedTradesSorted.map((trade) => {
                           const isShort = trade.is_short;
                           const isProfit = trade.profit_abs >= 0;
                           const sign = trade.profit_abs > 0 ? '+' : '';
