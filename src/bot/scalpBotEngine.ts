@@ -4393,8 +4393,7 @@ export function calculateDynamicDcaAmount(params: {
   const totalBal = Math.max(0, Number(params.totalBalanceUsdt || 0));
   const usedMargin = Math.max(0, Number(params.usedMarginUsdt || 0));
   const maxPairPct = Math.max(5, Number(params.maxPairMarginPct || 20.0));
-  // нижняя граница доливки — та, что передал вызывающий (для маленьких счетов она меньше 1$; минимум ордера держит биржа)
-  const minStake = Math.max(0.1, Number(params.minStakeUsdt || 5));
+  const minStake = Math.max(2, Number(params.minStakeUsdt || 5));
 
   if (curAmt <= 0 || openRate <= 0 || curPrice <= 0 || totalBal <= 0) {
     return {
