@@ -2319,6 +2319,10 @@ function appendLog(
     publicMarket: isDefaultPublic,
   });
   if (botLogs.length > 350) botLogs.shift();
+  // Входы, ошибки и предупреждения дублируем в логи сервера: журнал сайта живёт только в памяти и обнуляется при перезапуске
+  if (level === 'WARNING' || level === 'ERROR' || logger === 'freqtrade.bot.entry' || logger === 'freqtrade.scanner') {
+    console.info(`[journal] ${level} ${logger}: ${message.slice(0, 400)}`);
+  }
 }
 
 let tradesStore: FreqtradeTrade[] = [];
@@ -6062,6 +6066,13 @@ async function runScalpBotCycle(waitForActive = false) {
     // Scan all active USDT-M Futures with volume >= $50M, prioritized by 24h price swing / volatility
     const candidatePairs = await fetchTopVolatileFuturesPairs(50_000_000);
     const openedPerAccount = new Map<string, number>();
+    // Сводка цикла по аккаунтам: почему аккаунт не открыл сделку (в логи сервера)
+    const scanStats = new Map<string, Record<string, number>>();
+    const bumpStat = (accId: string, key: string) => {
+      const st = scanStats.get(accId) || {};
+      st[key] = (st[key] || 0) + 1;
+      scanStats.set(accId, st);
+    };
 
     let scannedCount = 0;
     let openedInThisCycle = 0;
@@ -6070,16 +6081,18 @@ async function runScalpBotCycle(waitForActive = false) {
 
       // Determine which enabled accounts are eligible to evaluate this pair
       const eligiblePreTradability = entryEnabledAccounts.filter((acc) => {
-        if ((openedPerAccount.get(acc.id) || 0) >= 3) return false;
+        if ((openedPerAccount.get(acc.id) || 0) >= 3) return (bumpStat(acc.id, 'cycleCap'), false);
         const lastCd = cooldownPairs.get(`${acc.id}:${pair}`) || 0;
-        if (Date.now() - lastCd < 3 * 60_000) return false;
+        if (Date.now() - lastCd < 3 * 60_000) return (bumpStat(acc.id, 'cooldown'), false);
         const accScopeId = getTargetAccountIdForRecord(acc);
         const accOpen = tradesStore.filter((t) => t.is_open && tradeMatchesAccount(t, acc, accScopeId));
-        if (accOpen.some((t) => t.pair === pair)) return false;
-        if (accOpen.length >= botConfig.max_open_trades) return false;
+        if (accOpen.some((t) => t.pair === pair)) return (bumpStat(acc.id, 'pairAlreadyOpen'), false);
+        if (accOpen.length >= botConfig.max_open_trades) return (bumpStat(acc.id, 'maxOpenTrades'), false);
         const { compoundedBalance: accDeposit } = getCompoundedAccountBalance(acc.id);
         const accUsedMargin = accOpen.reduce((sum, t) => sum + t.stake_amount, 0);
-        return accDeposit > 0 && (accUsedMargin / accDeposit) * 100 < 40.0;
+        const ok = accDeposit > 0 && (accUsedMargin / accDeposit) * 100 < 40.0;
+        if (!ok) bumpStat(acc.id, accDeposit > 0 ? 'margin40pct' : 'zeroDeposit');
+        return ok;
       });
 
       if (eligiblePreTradability.length === 0) {
@@ -6107,6 +6120,7 @@ async function runScalpBotCycle(waitForActive = false) {
           tradableByNet.set(netKey, ok);
         }
         if (ok) eligibleAccounts.push(acc);
+        else bumpStat(acc.id, 'notTradableOnExchange');
       }
       if (eligibleAccounts.length === 0) continue;
 
@@ -6207,7 +6221,10 @@ async function runScalpBotCycle(waitForActive = false) {
         const accUsedMargin = accOpen.reduce((sum, t) => sum + t.stake_amount, 0);
         if (accDeposit <= 0 || (accUsedMargin / accDeposit) * 100 >= 40.0) continue;
 
-        if (!hedgeEval.should_open_hedge) continue;
+        if (!hedgeEval.should_open_hedge) {
+          bumpStat(acc.id, 'noSignal');
+          continue;
+        }
 
         try {
           await openHedgeCampaign(pair, livePrice, mtf, c4h, c1d, {
@@ -6221,7 +6238,9 @@ async function runScalpBotCycle(waitForActive = false) {
           });
           openedPerAccount.set(acc.id, (openedPerAccount.get(acc.id) || 0) + 2);
           openedInThisCycle += 2;
+          bumpStat(acc.id, 'opened');
         } catch (entryErr: any) {
+          bumpStat(acc.id, 'exchangeError');
           cooldownPairs.set(`${acc.id}:${pair}`, Date.now());
           appendLog(
             'freqtrade.bot.entry',
@@ -6231,6 +6250,16 @@ async function runScalpBotCycle(waitForActive = false) {
           );
         }
       }
+    }
+
+    for (const acc of entryEnabledAccounts) {
+      const accScopeId = getTargetAccountIdForRecord(acc);
+      const accOpen = tradesStore.filter((t) => t.is_open && tradeMatchesAccount(t, acc, accScopeId));
+      const { compoundedBalance: accDeposit } = getCompoundedAccountBalance(acc.id);
+      const used = accOpen.reduce((sum, t) => sum + t.stake_amount, 0);
+      console.info(
+        `[scan] ${acc.name} (${acc.exchange}${acc.is_testnet ? ' test/demo' : ''}): баланс ${accDeposit.toFixed(2)}$, открыто ${accOpen.length}/${botConfig.max_open_trades}, маржа ${used.toFixed(2)}$ (${accDeposit > 0 ? ((used / accDeposit) * 100).toFixed(1) : '—'}%) | ${JSON.stringify(scanStats.get(acc.id) || {})}`
+      );
     }
 
     if (scannedCount > 0) {
