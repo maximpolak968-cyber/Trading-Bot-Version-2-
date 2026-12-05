@@ -716,15 +716,16 @@ export async function isPairTradableOnExchange(
   }
 
   if (exchange === 'bybit') {
-    const baseUrl = isTestnet ? 'https://api-testnet.bybit.com' : 'https://api.bybit.com';
-    const hostMap = await ensureBybitInstrumentsInfo(baseUrl);
-    if (hostMap.size > 50) {
-      const meta = hostMap.get(symbol);
-      if (!meta) return false;
-      if (meta.status && meta.status !== 'Trading') return false;
-      return true;
+    // Демо-счёт Bybit (api-demo) торгует теми же монетами, что и основной Bybit, а флаг «тестовый» у него тоже стоит.
+    // Раньше такой счёт сверялся только со списком тестовой сети, где части монет нет, и бот их пропускал.
+    const isOk = (m?: BybitSymbolFilterMeta) => Boolean(m && (!m.status || m.status === 'Trading'));
+    const mainMap = await ensureBybitInstrumentsInfo('https://api.bybit.com');
+    if (mainMap.size > 50 && isOk(mainMap.get(symbol))) return true;
+    if (isTestnet) {
+      const testMap = await ensureBybitInstrumentsInfo('https://api-testnet.bybit.com');
+      if (testMap.size > 50) return isOk(testMap.get(symbol));
     }
-    return true;
+    return mainMap.size > 50 ? false : true;
   }
 
   if (exchange === 'okx') {
