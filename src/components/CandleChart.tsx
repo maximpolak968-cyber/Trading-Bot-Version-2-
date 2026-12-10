@@ -92,7 +92,28 @@ interface CandleChartProps {
   loading?: boolean;
   /** Метки «Разбора разворотов»: прошлые подходы к уровням и их исход */
   reversalMarkers?: ReversalChartMarker[];
+  /** Позиции бумажного скальпинга по этой монете: входы, доливки, средняя, трейлинг, выход */
+  paperMarks?: PaperChartMark[];
+  /** Перейти к моменту на графике (клик по позиции скальпа); nonce — чтобы повторный клик снова переводил */
+  focusRequest?: { ts: number; nonce: number; pair: string } | null;
 }
+
+export interface PaperChartMark {
+  id: number;
+  pair: string;
+  dir: 1 | -1;
+  legs: Array<{ ts: number; entry: number; size: number }>;
+  open: boolean;
+  /** Открытая: цена включения трейлинга или текущий стоп трейлинга */
+  tp?: number;
+  trailOn?: boolean;
+  exitTs?: number;
+  exitPrice?: number;
+  /** Итог в % от номинала первой ноги */
+  retPct?: number;
+  selected?: boolean;
+}
+const EMPTY_PAPER_MARKS: PaperChartMark[] = [];
 
 export interface ReversalChartMarker {
   timestamp: number;
@@ -566,6 +587,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
   onQuickOrderFromChart,
   loading = false,
   reversalMarkers = EMPTY_REVERSAL_MARKERS,
+  paperMarks = EMPTY_PAPER_MARKS,
+  focusRequest = null,
 }) => {
   // На графике — только уровни, поставленные пользователем (+LVL / перетащенные). Автоматические справочные уровни
   // бота (1D GLOBAL, 4H RES/SUP) не рисуем: тейки и усреднения считаются по ATR, а эти линии засоряли график.
@@ -1609,6 +1632,110 @@ export const CandleChart: React.FC<CandleChartProps> = ({
         }
       }
       ctx.restore();
+    }
+
+    // 7c. БУМАЖНЫЙ СКАЛЬПИНГ (оранжевый): вход ▲/▼, доливки ●, у открытой — средняя и трейлинг до правого края,
+    //     у закрытой — пунктир до выхода ■ с итогом в %. Выбранная в панели позиция — ярче и толще.
+    const pmHere = paperMarks.filter((m) => m.pair === pair && m.legs.length > 0);
+    if (pmHere.length > 0 && items.length > 0) {
+      const firstTs = items[0].timestamp;
+      const anySelected = pmHere.some((m) => m.selected);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft, plotTop, plotRight - plotLeft, plotBottom - plotTop);
+      ctx.clip();
+      const amber = '#f59e0b';
+      for (const m of pmHere) {
+        if (!m.open && (m.exitTs || 0) < firstTs) continue;
+        const legs = [...m.legs].sort((a, b) => a.ts - b.ts);
+        const ex = timestampToX(legs[0].ts);
+        const ey = priceToY(legs[0].entry);
+        const hot = !!m.selected;
+        ctx.globalAlpha = anySelected && !hot ? 0.4 : 1;
+        if (!m.open && m.exitTs && m.exitPrice) {
+          const xx = timestampToX(m.exitTs);
+          const xy = priceToY(m.exitPrice);
+          const col = (m.retPct || 0) >= 0 ? '#26a69a' : '#ef5350';
+          ctx.strokeStyle = col;
+          ctx.lineWidth = hot ? 2.2 : 1.3;
+          ctx.setLineDash([5, 3]);
+          ctx.beginPath();
+          ctx.moveTo(ex, ey);
+          ctx.lineTo(xx, xy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          const q = hot ? 5 : 4;
+          ctx.fillStyle = col;
+          ctx.fillRect(xx - q, xy - q, q * 2, q * 2);
+          ctx.strokeStyle = '#131722';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(xx - q, xy - q, q * 2, q * 2);
+          const txt = `скальп ${(m.retPct || 0) >= 0 ? '+' : ''}${(m.retPct || 0).toFixed(2)}%`;
+          ctx.font = `${hot ? 'bold ' : ''}10px monospace`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          const ty = xy + (m.dir > 0 ? -13 : 13);
+          const tw = ctx.measureText(txt).width + 6;
+          ctx.fillStyle = 'rgba(19, 23, 34, 0.88)';
+          ctx.fillRect(xx - tw / 2, ty - 7, tw, 14);
+          ctx.fillStyle = col;
+          ctx.fillText(txt, xx, ty);
+        } else if (m.open) {
+          const units = legs.reduce((s, l) => s + l.size, 0);
+          const avg = legs.reduce((s, l) => s + l.size * l.entry, 0) / Math.max(1e-12, units);
+          const drawLine = (price: number, color: string, label: string, dash: number[]) => {
+            const y = priceToY(price);
+            if (y < plotTop || y > plotBottom) return;
+            ctx.strokeStyle = color;
+            ctx.lineWidth = hot ? 1.8 : 1.1;
+            ctx.setLineDash(dash);
+            ctx.beginPath();
+            ctx.moveTo(Math.max(plotLeft, ex), y);
+            ctx.lineTo(plotRight, y);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.font = `${hot ? 'bold ' : ''}10px monospace`;
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'bottom';
+            const tw = ctx.measureText(label).width + 6;
+            ctx.fillStyle = 'rgba(19, 23, 34, 0.88)';
+            ctx.fillRect(plotRight - tw - 4, y - 14, tw, 13);
+            ctx.fillStyle = color;
+            ctx.fillText(label, plotRight - 7, y - 2);
+          };
+          drawLine(avg, amber, `СКАЛЬП ${m.dir > 0 ? 'LONG' : 'SHORT'} · средняя ${formatAxisPrice(avg)}`, [6, 3]);
+          if (m.tp && m.tp > 0) {
+            drawLine(m.tp, m.trailOn ? '#26a69a' : '#9ca3af', m.trailOn ? `трейлинг-стоп ${formatAxisPrice(m.tp)}` : `включение трейлинга ${formatAxisPrice(m.tp)}`, [2, 3]);
+          }
+        }
+        // вход и доливки
+        const s = hot ? 7.5 : 6;
+        ctx.fillStyle = amber;
+        ctx.strokeStyle = '#131722';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        if (m.dir < 0) {
+          ctx.moveTo(ex, ey);
+          ctx.lineTo(ex - s, ey - s * 1.5);
+          ctx.lineTo(ex + s, ey - s * 1.5);
+        } else {
+          ctx.moveTo(ex, ey);
+          ctx.lineTo(ex - s, ey + s * 1.5);
+          ctx.lineTo(ex + s, ey + s * 1.5);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        for (const l of legs.slice(1)) {
+          ctx.beginPath();
+          ctx.arc(timestampToX(l.ts), priceToY(l.entry), hot ? 4.5 : 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = amber;
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+      ctx.globalAlpha = 1;
     }
 
     // 8. TRADINGVIEW / BYBIT HORIZONTAL LEVELS & DRAGGABLE TARGETS + DELETE [×] HIT BOXES
@@ -2696,6 +2823,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
     resolvePointAtCursor,
     onQuickOrderFromChart,
     reversalMarkers,
+    paperMarks,
   ]);
 
   // Mini sparkline SVG path for bottom DataZoom slider
@@ -3213,6 +3341,30 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       }
     };
   }, [chartGeometry.plotLeft, chartGeometry.plotWidth, view, processedCandles.length, loadOlderHistory]);
+
+  // Переход к позиции скальпа: ставим её вход примерно на треть от правого края. Ждём, пока загрузятся свечи
+  // выбранной монеты; если вход старше загруженной истории — догружаем историю и пробуем снова.
+  const appliedFocusNonceRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!focusRequest || appliedFocusNonceRef.current === focusRequest.nonce || focusRequest.pair !== pair) return;
+    const total = processedCandles.length;
+    if (total === 0 || loading) return;
+    const pw = chartGeometry.plotWidth;
+    if (!(pw > 0)) return;
+    if (processedCandles[0].timestamp > focusRequest.ts && !reachedBeginning) {
+      loadOlderHistory();
+      return;
+    }
+    let idx = processedCandles.findIndex((c) => c.timestamp >= focusRequest.ts);
+    if (idx < 0) idx = total - 1;
+    appliedFocusNonceRef.current = focusRequest.nonce;
+    setView((v) => {
+      const barsFit = pw / v.spacing;
+      return { spacing: v.spacing, offset: clampOffset(idx + barsFit * 0.65 - total, v.spacing, pw, total) };
+    });
+    setPriceScaleMult(1);
+    setPricePanOffset(0);
+  }, [focusRequest, pair, processedCandles, loading, chartGeometry.plotWidth, reachedBeginning, loadOlderHistory]);
 
   const handleZoomButton = (direction: 'in' | 'out' | 'all' | 'reset') => {
     const total = processedCandles.length;

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 
 // Бумажный скальпинг 1H: панель итогов. Ордера на биржу не отправляются — бот только считает, что было бы.
+export type PaperPos = Pos;
 type Pos = {
   id: number;
   pair: string;
@@ -20,8 +21,10 @@ type Pos = {
   units?: number;
   floating?: number;
   floating_usd?: number;
-  legs: Array<{ size: number; entry: number }>;
+  legs: Array<{ size: number; entry: number; ts: number }>;
+  exit_price?: number;
 };
+export type PaperScalpData = Data;
 type Data = {
   started_at: number;
   coins: number;
@@ -39,7 +42,8 @@ const dt = (t?: number) => (t ? new Date(t).toLocaleString('ru-RU', { day: '2-di
 const EXIT: Record<string, [string, string]> = { take_profit: ['тейк (правила v1)', ''], trailing: ['трейлинг', ''], shock: ['защита от новостной свечи', '⚡'], time_exit: ['выход по времени', '⏱'] };
 const usd = (x: number) => `${x >= 0 ? '+' : ''}${x.toFixed(2)}$`;
 
-export default function PaperScalpPanel({ authToken, accountId }: { authToken?: string; accountId?: string }) {
+/** Данные бумажного скальпинга выбранного аккаунта, обновление раз в минуту (панель и метки на графике) */
+export function usePaperScalpData(authToken?: string, accountId?: string): { data: Data | null; error: string } {
   const [data, setData] = useState<Data | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -59,7 +63,22 @@ export default function PaperScalpPanel({ authToken, accountId }: { authToken?: 
     const t = setInterval(load, 60_000);
     return () => { alive = false; clearInterval(t); };
   }, [authToken, accountId]);
+  return { data, error };
+}
 
+export default function PaperScalpPanel({
+  data,
+  error,
+  selectedId,
+  onPick,
+}: {
+  data: Data | null;
+  error: string;
+  selectedId?: number | null;
+  onPick?: (p: Pos) => void;
+}) {
+  const rowCls = (p: Pos) =>
+    `border-t border-[#242930] cursor-pointer hover:bg-[#1e222d] ${selectedId === p.id ? 'bg-[#2a2e39]' : ''}`;
   if (error) return <div className="p-3 text-[11px] text-[#f87171]">{error}</div>;
   if (!data) return <div className="p-3 text-[11px] text-[#9ca3af]">Загрузка…</div>;
   const s = data.stats;
@@ -97,7 +116,7 @@ export default function PaperScalpPanel({ authToken, accountId }: { authToken?: 
         ))}
       </div>
       <div>
-        <div className="font-semibold text-white mb-1">Открытые ({data.open.length})</div>
+        <div className="font-semibold text-white mb-1">Открытые ({data.open.length}) <span className="font-normal text-[10px] text-[#9ca3af]">· нажми на строку — откроется график монеты с этой сделкой</span></div>
         {data.open.length === 0 ? (
           <div className="text-[#6b7280] italic">Нет открытых бумажных позиций</div>
         ) : (
@@ -105,7 +124,7 @@ export default function PaperScalpPanel({ authToken, accountId }: { authToken?: 
             <thead className="text-[#9ca3af]"><tr><th className="text-left">Пара</th><th className="text-left">Сторона</th><th className="text-right">Средняя</th><th className="text-right" title="До включения трейлинга — цена включения, после — текущий стоп">Трейлинг</th><th className="text-right">Долив.</th><th className="text-right">Сейчас</th></tr></thead>
             <tbody>
               {data.open.map((p) => (
-                <tr key={p.id} className="border-t border-[#242930]">
+                <tr key={p.id} className={rowCls(p)} onClick={() => onPick?.(p)} title="Показать на графике">
                   <td>{short(p.pair)}{p.entry_type === 'spring' ? ' W' : ''}</td>
                   <td className={p.dir > 0 ? 'text-[#10b981]' : 'text-[#ef4444]'}>{p.dir > 0 ? 'LONG' : 'SHORT'}</td>
                   <td className="text-right">{fmtPx(p.avg_entry || p.legs[0].entry)}</td>
@@ -127,7 +146,7 @@ export default function PaperScalpPanel({ authToken, accountId }: { authToken?: 
             <thead className="text-[#9ca3af]"><tr><th className="text-left">Пара</th><th className="text-left">Сторона</th><th className="text-left">Закрыта</th><th className="text-right">Долив.</th><th className="text-right">Итог</th></tr></thead>
             <tbody>
               {data.closed.slice(0, 40).map((p) => (
-                <tr key={p.id} className="border-t border-[#242930]">
+                <tr key={p.id} className={rowCls(p)} onClick={() => onPick?.(p)} title="Показать на графике">
                   <td>{short(p.pair)}{p.entry_type === 'spring' ? ' W' : ''}</td>
                   <td className={p.dir > 0 ? 'text-[#10b981]' : 'text-[#ef4444]'}>{p.dir > 0 ? 'LONG' : 'SHORT'}</td>
                   <td title={(EXIT[p.exit_reason || 'time_exit'] || EXIT.time_exit)[0]}>{dt(p.closed_ts)} {(EXIT[p.exit_reason || 'time_exit'] || EXIT.time_exit)[1]}</td>

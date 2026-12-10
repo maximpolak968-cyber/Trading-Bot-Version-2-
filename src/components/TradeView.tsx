@@ -37,9 +37,9 @@ import {
   ChartDrawingObject,
   fmtComma,
 } from '../types/frequi';
-import { CandleChart, TradeLevelUpdatePayload, QuickOrderFromChartPayload, ReversalChartMarker } from './CandleChart';
+import { CandleChart, TradeLevelUpdatePayload, QuickOrderFromChartPayload, ReversalChartMarker, PaperChartMark } from './CandleChart';
 import ReversalHistoryPanel from './ReversalHistoryPanel';
-import PaperScalpPanel from './PaperScalpPanel';
+import PaperScalpPanel, { usePaperScalpData, type PaperPos } from './PaperScalpPanel';
 import TrendRegimeBadge from './TrendRegimeBadge';
 import { ProfitPill } from './ProfitPill';
 
@@ -193,6 +193,36 @@ export const TradeView: React.FC<TradeViewProps> = ({
   const [leftTab, setLeftTab] = useState<
     'pairs' | 'info' | 'perf' | 'balance' | 'daily' | 'pairlist' | 'locks' | 'paper'
   >('pairs');
+
+  // Бумажный скальпинг выбранного аккаунта: панель слева и метки на графике текущей монеты.
+  // Клик по позиции в панели открывает её монету и переводит график к моменту входа.
+  const { data: paperData, error: paperError } = usePaperScalpData(authToken, paperAccountId);
+  const [paperSelectedId, setPaperSelectedId] = useState<number | null>(null);
+  const [paperFocus, setPaperFocus] = useState<{ ts: number; nonce: number; pair: string } | null>(null);
+  const pickPaperPosition = (p: PaperPos) => {
+    setPaperSelectedId(p.id);
+    const firstTs = Math.min(...p.legs.map((l) => l.ts || p.opened_ts));
+    setPaperFocus({ ts: Number.isFinite(firstTs) ? firstTs : p.opened_ts, nonce: Date.now(), pair: p.pair });
+    if (p.pair !== selectedPair) onSelectPair(p.pair);
+  };
+  const paperMarks = useMemo<PaperChartMark[]>(() => {
+    if (!paperData) return [];
+    return [...paperData.open, ...paperData.closed]
+      .filter((p) => p.pair === selectedPair && Array.isArray(p.legs) && p.legs.length > 0)
+      .map((p) => ({
+        id: p.id,
+        pair: p.pair,
+        dir: p.dir,
+        legs: p.legs.map((l) => ({ ts: l.ts || p.opened_ts, entry: l.entry, size: l.size })),
+        open: p.status === 'open',
+        tp: p.tp,
+        trailOn: !!p.trail_on,
+        exitTs: p.closed_ts,
+        exitPrice: p.exit_price,
+        retPct: (p.ret || 0) * 100,
+        selected: p.id === paperSelectedId,
+      }));
+  }, [paperData, selectedPair, paperSelectedId]);
   const [pairFilter, setPairFilter] = useState('');
   const [isMultiPaneCoinsOpen, setIsMultiPaneCoinsOpen] = useState(false);
 
@@ -356,6 +386,8 @@ export const TradeView: React.FC<TradeViewProps> = ({
           <ReversalHistoryPanel pair={selectedPair} timeframe={timeframe} authToken={authToken} onMarkers={setReversalMarkers} />
           <CandleChart
             reversalMarkers={reversalMarkers}
+            paperMarks={paperMarks}
+            focusRequest={paperFocus}
             pair={selectedPair}
             availablePairs={availablePairs}
             pairMetrics={whitelist?.pair_metrics}
@@ -1487,7 +1519,9 @@ export const TradeView: React.FC<TradeViewProps> = ({
                     </div>
                   )}
 
-                  {leftTab === 'paper' && <PaperScalpPanel authToken={authToken} accountId={paperAccountId} />}
+                  {leftTab === 'paper' && (
+                    <PaperScalpPanel data={paperData} error={paperError} selectedId={paperSelectedId} onPick={pickPaperPosition} />
+                  )}
 
                   {leftTab === 'locks' && (
                     <div className="text-xs text-[#8b949e]">
