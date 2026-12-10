@@ -1866,6 +1866,7 @@ export default function App() {
         {activeRoute === 'trade' && (
           <TradeView
             selectedPair={selectedPair}
+            paperAccountId={viewAccount?.id}
             authToken={authToken}
             onSelectPair={setSelectedPair}
             timeframe={timeframe}

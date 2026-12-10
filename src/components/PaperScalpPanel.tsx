@@ -29,6 +29,7 @@ type Data = {
   legacy_closed?: number;
   open: Pos[];
   closed: Pos[];
+  account?: { id: string; name: string; exchange: string } | null;
   stats: { closed: number; wins: number; avg_ret: number; total_usd: number; floating_usd: number; by_month: Array<{ month: string; usd: number }>; by_entry?: Record<string, { closed: number; usd: number }> };
 };
 
@@ -38,14 +39,15 @@ const dt = (t?: number) => (t ? new Date(t).toLocaleString('ru-RU', { day: '2-di
 const EXIT: Record<string, [string, string]> = { take_profit: ['тейк (правила v1)', ''], trailing: ['трейлинг', ''], shock: ['защита от новостной свечи', '⚡'], time_exit: ['выход по времени', '⏱'] };
 const usd = (x: number) => `${x >= 0 ? '+' : ''}${x.toFixed(2)}$`;
 
-export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
+export default function PaperScalpPanel({ authToken, accountId }: { authToken?: string; accountId?: string }) {
   const [data, setData] = useState<Data | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
     let alive = true;
     const load = async () => {
       try {
-        const res = await fetch('/api/v1/paper_scalp', { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} });
+        const q = accountId ? `?account_id=${encodeURIComponent(accountId)}` : '';
+        const res = await fetch(`/api/v1/paper_scalp${q}`, { headers: authToken ? { Authorization: `Bearer ${authToken}` } : {} });
         if (!res.ok) throw new Error(res.status === 403 ? 'Доступно только владельцу' : `HTTP ${res.status}`);
         const j = await res.json();
         if (alive) { setData(j); setError(''); }
@@ -56,7 +58,7 @@ export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
     load();
     const t = setInterval(load, 60_000);
     return () => { alive = false; clearInterval(t); };
-  }, [authToken]);
+  }, [authToken, accountId]);
 
   if (error) return <div className="p-3 text-[11px] text-[#f87171]">{error}</div>;
   if (!data) return <div className="p-3 text-[11px] text-[#9ca3af]">Загрузка…</div>;
@@ -66,6 +68,11 @@ export default function PaperScalpPanel({ authToken }: { authToken?: string }) {
     <div className="flex-1 overflow-auto p-2.5 space-y-3 text-[11px] text-[#d1d5db]">
       <div className="p-2.5 rounded bg-[#1e222d] border border-[#2a2e39] space-y-1">
         <div className="font-semibold text-white">Бумажный скальпинг 1H · проверка без ордеров</div>
+        <div className="text-[10.5px] text-[#60a5fa]">
+          {data.account
+            ? `Аккаунт: ${data.account.name} (${data.account.exchange === 'bybit' ? 'Bybit' : 'Binance'}) — у каждого аккаунта свой скальпинг и своя история`
+            : 'Нет подключённого аккаунта биржи'}
+        </div>
         <div className="text-[10.5px] text-[#9ca3af]">
           Правила v2: все фьючерсы на криптовалюты, кроме BTC и ETH, с оборотом ≥ 100 млн $ (сейчас {data.coins}). Вход на откате по тренду (RSI ≤ 45 → возврат за EMA20,
           режим 1D+4H, фильтр монет, без «сонных» монет и без входов против BTC); не входит в сторону, которую основной бот уже держит по монете (в противоположную — можно); второй вход — Wyckoff spring/upthrust по тренду (прокол узкого диапазона 72 ч с объёмом и возврат внутрь, отмечен «W»). Доливки 1 → +1 → +2 только на выносе минимума 24 ч

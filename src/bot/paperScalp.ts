@@ -90,6 +90,7 @@ export interface PaperScalpPosition {
   ext?: number; // лучшая цена с момента включения трейлинга
   entry_type?: 'pullback' | 'spring'; // каким сигналом открыта
   ret?: number; // итог в долях номинала первой ноги, после издержек
+  account_id?: string | null; // аккаунт, на котором ведётся позиция (нет — общий скальп до разделения, это основной аккаунт)
   note?: string;
 }
 
