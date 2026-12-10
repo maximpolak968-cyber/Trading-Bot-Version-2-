@@ -4550,6 +4550,13 @@ async function loadPaperScalpUniverse(): Promise<string[]> {
   }
   return Date.now() - paperScalpUniverseAt < 6 * 3_600_000 ? paperScalpUniverse : [];
 }
+/** Аккаунт, к которому относится позиция скальпа. Строки без аккаунта — общий скальп до разделения — это основной аккаунт. */
+function paperScalpAccountOf(p: { account_id?: string | null }): string {
+  return p.account_id || resolveExchangeAccountRecord('master')?.id || 'master';
+}
+/** Сколько монет из общего списка торгуется на бирже каждого аккаунта (для панели) */
+const paperScalpCoinsByAccount = new Map<string, number>();
+
 async function runPaperScalpCycle(force = false): Promise<void> {
   const H = 3_600_000;
   const hourStart = Math.floor(Date.now() / H) * H;
@@ -4557,12 +4564,16 @@ async function runPaperScalpCycle(force = false): Promise<void> {
   if (!force && Date.now() - hourStart < 90_000) return; // ждём, пока биржа отдаст закрытую свечу
   paperScalpRunning = true;
   try {
-    const open = new Map<string, PaperScalpPosition>();
-    for (const pos of sqliteDb.listPaperScalp('open', 1000) as PaperScalpPosition[]) open.set(pos.pair, pos);
-    let checked = 0, failed = 0, opened = 0, closedNow = 0;
+    // Каждый аккаунт ведёт СВОЙ бумажный скальп: свои позиции и история, свои монеты (что торгуется на его бирже),
+    // своя проверка «бот уже держит эту сторону» и свой лимит позиций. Сигналы по монете общие — считаются один раз.
+    const accounts = exchangeAccountsStore.filter((a) => a.enabled && !isUserBotStopped(a.user_id || 'owner'));
+    const openAll = sqliteDb.listPaperScalp('open', 5000) as PaperScalpPosition[];
+    const openByKey = new Map<string, PaperScalpPosition>();
+    for (const pos of openAll) openByKey.set(`${paperScalpAccountOf(pos)}|${pos.pair}`, pos);
+    let checked = 0, failed = 0, opened = 0, closedNow = 0, skippedBusy = 0;
     const universe = await loadPaperScalpUniverse();
     const liquid = new Set(universe);
-    const pairs = [...new Set([...universe, ...open.keys()])]; // открытые позиции ведём, даже если оборот упал
+    const pairs = [...new Set([...universe, ...openAll.map((p) => p.pair)])]; // открытые позиции ведём, даже если оборот упал
     // режим BTC — фильтр «не входить против BTC»
     let btcDir = 0;
     try {
@@ -4572,12 +4583,34 @@ async function runPaperScalpCycle(force = false): Promise<void> {
     } catch {
       // без режима BTC фильтр пропускает только монеты с нейтральным BTC — то есть всё; ошибку видно в логе по числу проверенных
     }
-    const sideCount = (dir: number) => [...open.values()].filter((p) => p.v === 2 && p.dir === dir).length;
-    // стороны, которые основной бот уже держит по монете: скальпинг не входит в ту же сторону
+    // стороны, которые основной бот уже держит по монете на ЭТОМ аккаунте: скальпинг не входит в ту же сторону
     // (в хедж-режиме биржи нога слилась бы с позицией бота), но может войти в противоположную — как страховка
     const coinKey = (p: string) => String(p || '').split(':')[0].replace('/', '').toUpperCase();
-    const busy = new Set(tradesStore.filter((t) => t.is_open && t.pair).map((t) => `${coinKey(t.pair)}:${t.is_short ? -1 : 1}`));
-    let skippedBusy = 0;
+    const ctx = await Promise.all(
+      accounts.map(async (acc) => {
+        const scopeId = getTargetAccountIdForRecord(acc);
+        const busy = new Set(
+          tradesStore
+            .filter((t) => t.is_open && t.pair && tradeMatchesAccount(t, acc, scopeId))
+            .map((t) => `${coinKey(t.pair)}:${t.is_short ? -1 : 1}`)
+        );
+        const tradable = new Set<string>();
+        for (const pair of universe) {
+          try {
+            if (await isPairTradableOnExchange(pair, acc.exchange, acc.is_testnet)) tradable.add(pair);
+          } catch {
+            // список монет биржи не получен — по этой монете в этот час не входим
+          }
+        }
+        paperScalpCoinsByAccount.set(acc.id, tradable.size);
+        return { acc, busy, tradable };
+      })
+    );
+    const sideCount = (accId: string, dir: number) =>
+      [...openByKey.values()].filter((p) => p.v === 2 && p.dir === dir && paperScalpAccountOf(p) === accId).length;
+    const accName = (accId: string) => exchangeAccountsStore.find((a) => a.id === accId)?.name || accId;
+    const accUser = (accId: string) => exchangeAccountsStore.find((a) => a.id === accId)?.user_id || 'owner';
+
     for (const pair of pairs) {
       try {
         const [{ candles: c1h }, { candles: c4h }, { candles: c1d }] = await Promise.all([
@@ -4590,9 +4623,9 @@ async function runPaperScalpCycle(force = false): Promise<void> {
         const now = Date.now();
         const closed = c1h.filter((c) => c.timestamp + H <= now);
         const forming = c1h.find((c) => c.timestamp + H > now);
-        // 1) ведём открытую позицию по каждому новому закрытому часу
-        let pos = open.get(pair);
-        if (pos) {
+        // 1) ведём открытые позиции всех аккаунтов по этой монете — по каждому новому закрытому часу
+        for (const pos of openAll.filter((p) => p.pair === pair && p.status === 'open')) {
+          const accId = paperScalpAccountOf(pos);
           for (let k = 1; k < closed.length; k++) {
             const bar = closed[k];
             if (bar.timestamp <= pos.last_bar_ts) continue;
@@ -4602,37 +4635,42 @@ async function runPaperScalpCycle(force = false): Promise<void> {
               appendLog(
                 'freqtrade.paper.scalp',
                 'INFO',
-                `📝 [Бумажный скальпинг] ${pair} ${pos.dir > 0 ? 'LONG' : 'SHORT'} закрыта (${({ take_profit: 'тейк', trailing: 'трейлинг', shock: 'защита от новостной свечи', time_exit: 'выход по времени' } as Record<string, string>)[pos.exit_reason || 'time_exit']}): ${((pos.ret || 0) * 100).toFixed(2)}% от номинала, доливок ${pos.adds}`,
-                { userId: 'owner' }
+                `📝 [Бумажный скальпинг · ${accName(accId)}] ${pair} ${pos.dir > 0 ? 'LONG' : 'SHORT'} закрыта (${({ take_profit: 'тейк', trailing: 'трейлинг', shock: 'защита от новостной свечи', time_exit: 'выход по времени' } as Record<string, string>)[pos.exit_reason || 'time_exit']}): ${((pos.ret || 0) * 100).toFixed(2)}% от номинала, доливок ${pos.adds}`,
+                { userId: accUser(accId) }
               );
               break;
             }
           }
           sqliteDb.savePaperScalp(pos);
-          if (pos.status === 'closed') { open.delete(pair); pos = undefined; }
+          if (pos.status === 'closed') openByKey.delete(`${accId}|${pair}`);
         }
-        // 2) нет позиции — проверяем сигнал на последней закрытой свече (вход по открытию текущего часа)
-        if (!pos && liquid.has(pair) && forming && closed.length >= 200) {
-          const last = closed[closed.length - 1];
-          const reg = assessMarketRegime(assessTimeframeTrend(c1d, '1D'), assessTimeframeTrend(c4h, '4H'));
-          const regimeDir = reg.allow_entry && reg.primary_side ? (reg.primary_side === 'long' ? 1 : -1) : 0;
-          const quality = assessCoinQuality(c4h);
-          const sig = evaluatePaperScalpSignal(closed.slice(-400), regimeDir, quality.ok, btcDir);
-          const sameSideBusy = !!sig && busy.has(`${coinKey(pair)}:${sig.dir}`);
-          if (sameSideBusy && sig && sig.signalTs === last.timestamp) skippedBusy++;
-          if (sig && !sameSideBusy && sig.signalTs === last.timestamp && sideCount(sig.dir) < PAPER_SCALP_RULES.maxPerSide) {
-            const np = openPaperScalpPosition(pair, sig, { timestamp: forming.timestamp, open: forming.open });
-            np.id = sqliteDb.savePaperScalp(np);
-            if (np.id) {
-              opened++;
-              open.set(pair, np);
-              appendLog(
-                'freqtrade.paper.scalp',
-                'INFO',
-                `📝 [Бумажный скальпинг] ${pair} открыта ${np.dir > 0 ? 'LONG' : 'SHORT'} @ ${forming.open} (трейлинг с ${np.tp.toPrecision(6)}, ATR ${np.atr.toPrecision(4)}): ${sig.reason}. Ордер на биржу не отправляется.`,
-                { userId: 'owner' }
-              );
-            }
+        // 2) у аккаунта нет позиции по монете — проверяем сигнал на последней закрытой свече (вход по открытию текущего часа)
+        if (!liquid.has(pair) || !forming || closed.length < 200) continue;
+        const last = closed[closed.length - 1];
+        let sig: ReturnType<typeof evaluatePaperScalpSignal> | undefined;
+        let sigReady = false;
+        for (const { acc, busy, tradable } of ctx) {
+          if (openByKey.has(`${acc.id}|${pair}`) || !tradable.has(pair)) continue;
+          if (!sigReady) {
+            const reg = assessMarketRegime(assessTimeframeTrend(c1d, '1D'), assessTimeframeTrend(c4h, '4H'));
+            const regimeDir = reg.allow_entry && reg.primary_side ? (reg.primary_side === 'long' ? 1 : -1) : 0;
+            sig = evaluatePaperScalpSignal(closed.slice(-400), regimeDir, assessCoinQuality(c4h).ok, btcDir);
+            sigReady = true;
+          }
+          if (!sig || sig.signalTs !== last.timestamp) break;
+          if (busy.has(`${coinKey(pair)}:${sig.dir}`)) { skippedBusy++; continue; }
+          if (sideCount(acc.id, sig.dir) >= PAPER_SCALP_RULES.maxPerSide) continue;
+          const np: PaperScalpPosition = { ...openPaperScalpPosition(pair, sig, { timestamp: forming.timestamp, open: forming.open }), account_id: acc.id };
+          np.id = sqliteDb.savePaperScalp(np);
+          if (np.id) {
+            opened++;
+            openByKey.set(`${acc.id}|${pair}`, np);
+            appendLog(
+              'freqtrade.paper.scalp',
+              'INFO',
+              `📝 [Бумажный скальпинг · ${acc.name}] ${pair} открыта ${np.dir > 0 ? 'LONG' : 'SHORT'} @ ${forming.open} (трейлинг с ${np.tp.toPrecision(6)}, ATR ${np.atr.toPrecision(4)}): ${sig.reason}. Ордер на биржу не отправляется.`,
+              { userId: acc.user_id || 'owner' }
+            );
           }
         }
       } catch {
@@ -4640,7 +4678,8 @@ async function runPaperScalpCycle(force = false): Promise<void> {
       }
     }
     paperScalpLastHour = hourStart;
-    console.info(`[paper-scalp] ${new Date(hourStart).toISOString().slice(0, 13)}h: ликвидных ${universe.length}, BTC ${btcDir}, проверено ${checked}/${pairs.length}, ошибок ${failed}, сигналов пропущено (бот уже в этой стороне) ${skippedBusy}, открыто ${opened}, закрыто ${closedNow}, открытых всего ${open.size}`);
+    const perAcc = ctx.map(({ acc }) => `${acc.name}: монет ${paperScalpCoinsByAccount.get(acc.id) || 0}, открыто ${[...openByKey.values()].filter((p) => paperScalpAccountOf(p) === acc.id).length}`).join('; ');
+    console.info(`[paper-scalp] ${new Date(hourStart).toISOString().slice(0, 13)}h: ликвидных ${universe.length}, BTC ${btcDir}, проверено ${checked}/${pairs.length}, ошибок ${failed}, сигналов пропущено (бот уже в этой стороне) ${skippedBusy}, открыто ${opened}, закрыто ${closedNow} | ${perAcc}`);
   } finally {
     paperScalpRunning = false;
   }
@@ -7039,11 +7078,20 @@ async function startServer() {
   });
 
   app.get('/api/v1/paper_scalp', async (req, res) => {
-    const auth = requireOwner(req, res);
+    const auth = requireAuth(req, res);
     if (!auth) return;
     const U = PAPER_SCALP_RULES.unitNotionalUsd;
-    const openRows = sqliteDb.listPaperScalp('open', 200) as PaperScalpPosition[];
-    const closedRows = sqliteDb.listPaperScalp('closed', 2000) as PaperScalpPosition[];
+    // Скальп отдельный у каждого аккаунта: показываем только выбранный аккаунт из доступных пользователю
+    const myAccounts = getAccountsForUser(auth);
+    const wanted = String(req.query.account_id || '');
+    const masterAcc = resolveExchangeAccountRecord('master');
+    const viewAcc =
+      myAccounts.find((a) => a.id === wanted) ||
+      myAccounts.find((a) => masterAcc && a.id === masterAcc.id) ||
+      myAccounts[0];
+    const inView = (p: PaperScalpPosition) => Boolean(viewAcc) && paperScalpAccountOf(p) === viewAcc!.id;
+    const openRows = (sqliteDb.listPaperScalp('open', 5000) as PaperScalpPosition[]).filter(inView);
+    const closedRows = (sqliteDb.listPaperScalp('closed', 20000) as PaperScalpPosition[]).filter(inView).slice(0, 2000);
     const openOut = await Promise.all(
       openRows.map(async (p) => {
         let px = tickerCache.get(p.pair)?.price || 0;
@@ -7063,7 +7111,8 @@ async function startServer() {
     res.json({
       started_at: Math.min(paperScalpStartedAt, ...closedV2.map((p) => p.opened_ts), ...openRows.filter((p) => p.v === 2).map((p) => p.opened_ts)),
       rules: PAPER_SCALP_RULES,
-      coins: paperScalpUniverse.length,
+      coins: viewAcc ? paperScalpCoinsByAccount.get(viewAcc.id) ?? paperScalpUniverse.length : 0,
+      account: viewAcc ? { id: viewAcc.id, name: viewAcc.name, exchange: viewAcc.exchange } : null,
       legacy_closed: closedRows.length - closedV2.length,
       unit_usd: U,
       open: openOut,

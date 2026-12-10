@@ -431,6 +431,36 @@ export class SqliteBotDatabase {
         // column already exists
       }
     }
+
+    // Бумажный скальпинг ведётся отдельно по каждому аккаунту: добавляем account_id и уникальность по аккаунту.
+    // Старые строки (общий скальп до разделения) остаются с account_id = NULL — сервер относит их к основному аккаунту.
+    try {
+      const cols = this.db.prepare(`PRAGMA table_info(paper_scalp)`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === 'account_id')) {
+        this.db.exec(`
+          BEGIN;
+          ALTER TABLE paper_scalp RENAME TO paper_scalp_shared_old;
+          CREATE TABLE paper_scalp (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            account_id TEXT,
+            pair TEXT NOT NULL,
+            status TEXT NOT NULL,
+            opened_ts INTEGER NOT NULL,
+            closed_ts INTEGER,
+            ret REAL,
+            data TEXT NOT NULL,
+            UNIQUE(account_id, pair, opened_ts)
+          );
+          INSERT INTO paper_scalp (id, account_id, pair, status, opened_ts, closed_ts, ret, data)
+            SELECT id, NULL, pair, status, opened_ts, closed_ts, ret, data FROM paper_scalp_shared_old;
+          DROP TABLE paper_scalp_shared_old;
+          COMMIT;
+        `);
+      }
+    } catch (e) {
+      try { this.db.exec('ROLLBACK'); } catch { /* нет открытой транзакции */ }
+      console.error('[paper-scalp] миграция account_id не выполнена:', e);
+    }
   }
 
   private parseStoredUtcTimestamp(dateStr?: string | null, explicitTs?: number | null): number | null {
@@ -874,7 +904,7 @@ export class SqliteBotDatabase {
   }
 
   /** Бумажный скальпинг: сохранить позицию (вставка или обновление по id). Возвращает id. */
-  public savePaperScalp(pos: { id?: number; pair: string; status: string; opened_ts: number; closed_ts?: number; ret?: number }): number {
+  public savePaperScalp(pos: { id?: number; account_id?: string | null; pair: string; status: string; opened_ts: number; closed_ts?: number; ret?: number }): number {
     const data = JSON.stringify(pos);
     if (pos.id) {
       this.db
@@ -883,8 +913,8 @@ export class SqliteBotDatabase {
       return pos.id;
     }
     const r = this.db
-      .prepare(`INSERT OR IGNORE INTO paper_scalp (pair, status, opened_ts, closed_ts, ret, data) VALUES (?, ?, ?, ?, ?, ?)`)
-      .run(pos.pair, pos.status, pos.opened_ts, pos.closed_ts ?? null, pos.ret ?? null, data);
+      .prepare(`INSERT OR IGNORE INTO paper_scalp (account_id, pair, status, opened_ts, closed_ts, ret, data) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(pos.account_id ?? null, pos.pair, pos.status, pos.opened_ts, pos.closed_ts ?? null, pos.ret ?? null, data);
     const id = Number(r.lastInsertRowid || 0);
     if (id) this.db.prepare(`UPDATE paper_scalp SET data = ? WHERE id = ?`).run(JSON.stringify({ ...pos, id }), id);
     return id;
@@ -893,9 +923,9 @@ export class SqliteBotDatabase {
   public listPaperScalp(status?: 'open' | 'closed', limit = 500): any[] {
     try {
       const rows = status
-        ? (this.db.prepare(`SELECT id, data FROM paper_scalp WHERE status = ? ORDER BY opened_ts DESC LIMIT ?`).all(status, limit) as any[])
-        : (this.db.prepare(`SELECT id, data FROM paper_scalp ORDER BY opened_ts DESC LIMIT ?`).all(limit) as any[]);
-      return rows.map((r) => ({ ...JSON.parse(r.data), id: Number(r.id) }));
+        ? (this.db.prepare(`SELECT id, account_id, data FROM paper_scalp WHERE status = ? ORDER BY opened_ts DESC LIMIT ?`).all(status, limit) as any[])
+        : (this.db.prepare(`SELECT id, account_id, data FROM paper_scalp ORDER BY opened_ts DESC LIMIT ?`).all(limit) as any[]);
+      return rows.map((r) => ({ ...JSON.parse(r.data), id: Number(r.id), account_id: r.account_id ?? null }));
     } catch {
       return [];
     }

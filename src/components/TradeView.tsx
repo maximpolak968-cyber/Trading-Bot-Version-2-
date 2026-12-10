@@ -47,6 +47,8 @@ export type RightPanelSection = 'open' | 'scalp' | 'averaged' | 'closed' | 'bot'
 
 interface TradeViewProps {
   selectedPair: string;
+  /** Аккаунт, чей бумажный скальпинг показывать (у каждого аккаунта он свой) */
+  paperAccountId?: string;
   /** Токен для запроса режима рынка (значок тренда над графиком) */
   authToken?: string;
   onSelectPair: (pair: string) => void;
@@ -131,6 +133,7 @@ function shortDateStr(dateStr?: string, timestamp?: number): string {
 
 export const TradeView: React.FC<TradeViewProps> = ({
   selectedPair,
+  paperAccountId,
   authToken,
   onSelectPair,
   timeframe,
@@ -1216,7 +1219,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                     { id: 'daily', icon: FolderClock, title: 'Прибыль по дням' },
                     { id: 'pairlist', icon: AlignLeft, title: 'Белый и чёрный список' },
                     { id: 'locks', icon: Lock, title: 'Блокировки пар' },
-                    ...(isOwner ? [{ id: 'paper', icon: FlaskConical, title: 'Бумажный скальпинг 1H (проверка без ордеров)' }] : []),
+                    { id: 'paper', icon: FlaskConical, title: 'Бумажный скальпинг 1H (проверка без ордеров)' },
                   ].map((tab) => {
                     const Icon = tab.icon;
                     const active = leftTab === tab.id;
@@ -1484,7 +1487,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                     </div>
                   )}
 
-                  {leftTab === 'paper' && <PaperScalpPanel authToken={authToken} />}
+                  {leftTab === 'paper' && <PaperScalpPanel authToken={authToken} accountId={paperAccountId} />}
 
                   {leftTab === 'locks' && (
                     <div className="text-xs text-[#8b949e]">
