@@ -2901,6 +2901,7 @@ async function initializeBotTrades() {
   }
 
   tradesStore = cleanTrades;
+  removeClosedSyncDuplicateRecords();
   // Сценарий 4 отключён: стопов повторного лока (Re-Hedge / Whipsaw) у позиций быть не должно — снимаем при загрузке
   if (!HEDGE_REHEDGE_SCENARIO_ENABLED) {
     for (const t of tradesStore) {
@@ -3159,6 +3160,42 @@ async function dispatchOrderToExchangeAccount(
 
 const dismissedExchangeSyncKeys = new Set<string>();
 
+/**
+ * Закрытые дубли ног хеджа: синхронизация с биржей заводила копию позиции (EXCHANGE_SYNC_LIVE, без кампании), пока бот
+ * в ту же секунду открывал или закрывал эту ногу. Копия закрывалась вместе с ногой и выглядела как отдельная сделка
+ * в минус (вкладка «Скальпинг»), а её результат удваивался в итогах. Убираем такие копии: та же запись аккаунта, монета,
+ * сторона, вход в пределах 15 с, тот же объём (±2%) и закрытие в пределах 2 минут от настоящей ноги.
+ */
+function removeClosedSyncDuplicateRecords(): void {
+  const isSyncCopy = (t: FreqtradeTrade) => t.enter_tag === 'EXCHANGE_SYNC_LIVE' && !t.campaign_id;
+  const removed: string[] = [];
+  const removeIds = new Set<number>();
+  for (const dup of tradesStore) {
+    if (dup.is_open || !isSyncCopy(dup)) continue;
+    const original = tradesStore.find(
+      (o) =>
+        o.trade_id !== dup.trade_id &&
+        !removeIds.has(o.trade_id) &&
+        !isSyncCopy(o) &&
+        !o.is_open &&
+        (o.account_id || 'master') === (dup.account_id || 'master') &&
+        o.pair === dup.pair &&
+        o.is_short === dup.is_short &&
+        Math.abs(Number(o.open_timestamp || 0) - Number(dup.open_timestamp || 0)) <= 15_000 &&
+        Number(o.amount) > 0 &&
+        Math.abs(Number(o.amount) - Number(dup.amount)) / Number(o.amount) <= 0.02 &&
+        Math.abs(Number(o.close_timestamp || 0) - Number(dup.close_timestamp || 0)) <= 120_000
+    );
+    if (!original) continue;
+    removeIds.add(dup.trade_id);
+    removed.push(`#${dup.trade_id} ${dup.pair} ${dup.is_short ? 'S' : 'L'} ${dup.account_id || 'master'} PnL ${dup.profit_abs} (копия #${original.trade_id})`);
+  }
+  if (removeIds.size === 0) return;
+  for (const id of removeIds) sqliteDb.deleteTrade(id);
+  tradesStore = tradesStore.filter((t) => !removeIds.has(t.trade_id));
+  console.info(`[dedupe] убраны закрытые дубли ног хеджа (${removeIds.size}): ${removed.join('; ')}`);
+}
+
 function reconcileExchangeAccountOpenDuplicates(targetAccountId: string): void {
   const grouped = new Map<string, FreqtradeTrade[]>();
   for (const t of tradesStore) {
@@ -3398,7 +3435,10 @@ async function syncPositionsAndHistoryFromExchanges(
         totalPosUnrealized += Number(pos.unrealized_pnl || 0);
         totalPosMargin += Number(pos.margin_usdt || 0);
         const lockKey = getPosLockKey(targetAccountId, pos.pair, pos.is_short);
-        if (activePositionKeys.has(lockKey)) continue;
+        // Открытие сделки держит ключ по id аккаунта, а закрытие — по id записи ('master' у основного аккаунта):
+        // проверяем оба, иначе позицию в момент открытия/закрытия ботом синхронизация принимала за чужую и заводила дубль
+        const accLockKeyForPos = getPosLockKey(acc.id, pos.pair, pos.is_short);
+        if (activePositionKeys.has(lockKey) || activePositionKeys.has(accLockKeyForPos)) continue;
         const syncKey = `open:${targetAccountId}:${pos.pair}:${pos.is_short ? 'S' : 'L'}:${pos.entry_price}`;
         if (dismissedExchangeSyncKeys.has(syncKey)) continue;
         const existingOpen = tradesStore.find(
@@ -3663,7 +3703,22 @@ async function syncPositionsAndHistoryFromExchanges(
               t.pair === pos.pair &&
               t.is_short === pos.is_short
           );
-          if (raceExisting || activePositionKeys.has(lockKey)) {
+          // Позицию по этой монете и стороне бот только что закрыл (снимок позиций взят до закрытия) — это не новая
+          // позиция, а остаток устаревшего снимка: не заводим её дублем
+          const recentlyClosedSame = tradesStore.find(
+            (t) =>
+              !t.is_open &&
+              tradeMatchesAccount(t, acc, targetAccountId) &&
+              t.pair === pos.pair &&
+              t.is_short === pos.is_short &&
+              Number(t.close_timestamp || 0) > Date.now() - 3 * 60_000
+          );
+          if (
+            raceExisting ||
+            recentlyClosedSame ||
+            activePositionKeys.has(lockKey) ||
+            activePositionKeys.has(accLockKeyForPos)
+          ) {
             continue;
           }
 
@@ -4964,11 +5019,24 @@ async function runScalpBotCycle(waitForActive = false) {
         (trade.dca_count || 0) === 0 &&
         (openSibling.dca_count || 0) === 0 &&
         trade.open_timestamp > 0 &&
-        Date.now() - trade.open_timestamp >= 24 * 3600 * 1000
+        openSibling.open_timestamp > 0 &&
+        Date.now() - Math.max(trade.open_timestamp, openSibling.open_timestamp) >= 24 * 3600 * 1000
       ) {
-        const distFromEntryPct =
-          (Math.abs(currentPrice - trade.open_rate) / Math.max(1e-8, trade.open_rate)) * 100;
-        if (distFromEntryPct <= 0.15) {
+        // Цена «у входа» должна подтверждаться двумя независимыми источниками — текущей ценой позиции и свежей
+        // закрытой/формирующейся 1H свечой рынка — и быть у входа ОБЕИХ ног. Раньше хватало одной цены позиции:
+        // из потока биржи она бывает устаревшей (подставляется цена входа), и 08.12 бот разом закрыл кампании,
+        // ушедшие от входа на 3–29%, как «флэт». Нога с другой ценой входа (переподтянутая с биржи) тоже не повод.
+        const lastCandle = candles1h[candles1h.length - 1];
+        const candleFresh = Boolean(lastCandle) && Date.now() - lastCandle.timestamp <= 2 * 3600 * 1000;
+        const nearEntry = (price: number, entry: number) =>
+          price > 0 && entry > 0 && (Math.abs(price - entry) / entry) * 100 <= 0.15;
+        const isFlatAtEntry =
+          candleFresh &&
+          nearEntry(currentPrice, trade.open_rate) &&
+          nearEntry(currentPrice, openSibling.open_rate) &&
+          nearEntry(lastCandle.close, trade.open_rate) &&
+          nearEntry(lastCandle.close, openSibling.open_rate);
+        if (isFlatAtEntry) {
           for (const leg of [trade, openSibling]) {
             if (!leg.is_open) continue;
             const legLockKey = getPosLockKey(leg.account_id || tradeAccScopeId, leg.pair, leg.is_short);
