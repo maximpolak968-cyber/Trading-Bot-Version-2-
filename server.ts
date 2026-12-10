@@ -3167,7 +3167,9 @@ const dismissedExchangeSyncKeys = new Set<string>();
  * сторона, вход в пределах 15 с, тот же объём (±2%) и закрытие в пределах 2 минут от настоящей ноги.
  */
 function removeClosedSyncDuplicateRecords(): void {
-  const isSyncCopy = (t: FreqtradeTrade) => t.enter_tag === 'EXCHANGE_SYNC_LIVE' && !t.campaign_id;
+  // Копия синхронизации: без кампании или привязанная синхронизацией к кампании (id с '-linked-')
+  const isSyncCopy = (t: FreqtradeTrade) =>
+    t.enter_tag === 'EXCHANGE_SYNC_LIVE' && (!t.campaign_id || String(t.campaign_id).includes('-linked-'));
   const removed: string[] = [];
   const removeIds = new Set<number>();
   for (const dup of tradesStore) {
@@ -3176,7 +3178,7 @@ function removeClosedSyncDuplicateRecords(): void {
       (o) =>
         o.trade_id !== dup.trade_id &&
         !removeIds.has(o.trade_id) &&
-        !isSyncCopy(o) &&
+        o.enter_tag !== 'EXCHANGE_SYNC_LIVE' &&
         !o.is_open &&
         (o.account_id || 'master') === (dup.account_id || 'master') &&
         o.pair === dup.pair &&
