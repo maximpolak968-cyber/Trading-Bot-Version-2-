@@ -143,6 +143,24 @@ const bybitSymbolMetaByHost = new Map<
 const bybitHostCache = new Map<string, string>();
 const bybitLeverageCache = new Map<string, number>();
 const bybitHedgeModeCache = new Map<string, boolean>();
+/**
+ * Bybit ограничивает частоту запросов (10006 Too many visits). Снятие тейков запускается сразу по всем сделкам,
+ * поэтому такие запросы одного ключа идут по очереди с паузой.
+ */
+const bybitTpCancelQueue = new Map<string, Promise<void>>();
+const BYBIT_TP_CANCEL_GAP_MS = 250;
+async function runInBybitTpCancelQueue<T>(apiKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = bybitTpCancelQueue.get(apiKey) || Promise.resolve();
+  const run = prev.then(fn);
+  bybitTpCancelQueue.set(
+    apiKey,
+    run.then(
+      () => new Promise<void>((r) => setTimeout(r, BYBIT_TP_CANCEL_GAP_MS)),
+      () => undefined
+    )
+  );
+  return run;
+}
 /** Bybit включает Hedge Mode по монете (symbol) или сразу для всех USDT-контрактов (coin). Ключи: apiKey (coin) и apiKey:SYMBOL. */
 const bybitHedgeConfirmed = new Set<string>();
 
@@ -5922,49 +5940,55 @@ export async function cancelExchangeTakeProfitOrders(
   }
 
   if (creds.exchange === 'bybit') {
-    let lastBybitErr = '';
-    for (const baseUrl of getBybitCandidateHosts(cleanKey, creds.isTestnet)) {
-      try {
-        const sendCancel = async (positionIdx: 0 | 1 | 2, forceTimeSync = false) => {
-          const timestamp = await getBybitTimestamp(baseUrl, forceTimeSync);
-          const recvWindow = '15000';
-          const bodyStr = JSON.stringify({ category: 'linear', symbol, takeProfit: '0', tpslMode: 'Full', positionIdx });
-          const res = await makeHttpsRequest(`${baseUrl}/v5/position/trading-stop`, {
-            method: 'POST',
-            headers: {
-              'X-BAPI-API-KEY': cleanKey,
-              'X-BAPI-TIMESTAMP': timestamp,
-              'X-BAPI-SIGN': signBybitV5(timestamp, cleanKey, recvWindow, bodyStr, cleanSecret),
-              'X-BAPI-RECV-WINDOW': recvWindow,
-              'Content-Type': 'application/json',
-            },
-            body: bodyStr,
-            timeoutMs: 6000,
-          });
-          if (res.statusCode !== 200) return { retCode: -res.statusCode, retMsg: `HTTP ${res.statusCode}` };
-          const json = JSON.parse(res.data);
-          return { retCode: Number(json.retCode), retMsg: String(json.retMsg || '') };
-        };
+    return runInBybitTpCancelQueue(cleanKey, async () => {
+      let lastBybitErr = '';
+      for (const baseUrl of getBybitCandidateHosts(cleanKey, creds.isTestnet)) {
+        try {
+          const sendCancel = async (positionIdx: 0 | 1 | 2, forceTimeSync = false) => {
+            const timestamp = await getBybitTimestamp(baseUrl, forceTimeSync);
+            const recvWindow = '15000';
+            const bodyStr = JSON.stringify({ category: 'linear', symbol, takeProfit: '0', tpslMode: 'Full', positionIdx });
+            const res = await makeHttpsRequest(`${baseUrl}/v5/position/trading-stop`, {
+              method: 'POST',
+              headers: {
+                'X-BAPI-API-KEY': cleanKey,
+                'X-BAPI-TIMESTAMP': timestamp,
+                'X-BAPI-SIGN': signBybitV5(timestamp, cleanKey, recvWindow, bodyStr, cleanSecret),
+                'X-BAPI-RECV-WINDOW': recvWindow,
+                'Content-Type': 'application/json',
+              },
+              body: bodyStr,
+              timeoutMs: 6000,
+            });
+            if (res.statusCode !== 200) return { retCode: -res.statusCode, retMsg: `HTTP ${res.statusCode}` };
+            const json = JSON.parse(res.data);
+            return { retCode: Number(json.retCode), retMsg: String(json.retMsg || '') };
+          };
 
-        const legIdx: 1 | 2 = params.isShort ? 2 : 1;
-        let idx: 0 | 1 | 2 = bybitHedgeModeCache.get(cleanKey) === true ? legIdx : 0;
-        let r = await sendCancel(idx);
-        if (r.retCode === 10002) r = await sendCancel(idx, true);
-        // После перезапуска режим счёта ещё не известен: биржа отвечает, что сторона позиции не та, — берём другую
-        if (r.retCode === 10001 && r.retMsg.toLowerCase().includes('position')) {
-          idx = idx === 0 ? legIdx : 0;
-          r = await sendCancel(idx);
-          if (idx !== 0 && (r.retCode === 0 || r.retCode === 34040)) bybitHedgeModeCache.set(cleanKey, true);
+          const legIdx: 1 | 2 = params.isShort ? 2 : 1;
+          let idx: 0 | 1 | 2 = bybitHedgeModeCache.get(cleanKey) === true ? legIdx : 0;
+          let r = await sendCancel(idx);
+          if (r.retCode === 10002) r = await sendCancel(idx, true);
+          for (let i = 0; i < 2 && r.retCode === 10006; i++) {
+            await new Promise((done) => setTimeout(done, 1500));
+            r = await sendCancel(idx);
+          }
+          // После перезапуска режим счёта ещё не известен: биржа отвечает, что сторона позиции не та, — берём другую
+          if (r.retCode === 10001 && r.retMsg.toLowerCase().includes('position')) {
+            idx = idx === 0 ? legIdx : 0;
+            r = await sendCancel(idx);
+            if (idx !== 0 && (r.retCode === 0 || r.retCode === 34040)) bybitHedgeModeCache.set(cleanKey, true);
+          }
+          // 34040 — «не изменено»: тейка и так нет
+          if (r.retCode === 0 || r.retCode === 34040) return { success: true, cancelled: r.retCode === 0 ? 1 : 0 };
+          // ключ другой среды — ответ следующего хоста важнее
+          if (![10003, 10004, 33004].includes(r.retCode) || !lastBybitErr) lastBybitErr = `Bybit [${r.retCode}]: ${r.retMsg}`;
+        } catch (e: any) {
+          if (!lastBybitErr) lastBybitErr = `нет связи с Bybit: ${e?.message || e}`;
         }
-        // 34040 — «не изменено»: тейка и так нет
-        if (r.retCode === 0 || r.retCode === 34040) return { success: true, cancelled: r.retCode === 0 ? 1 : 0 };
-        // ключ другой среды — ответ следующего хоста важнее
-        if (![10003, 10004, 33004].includes(r.retCode) || !lastBybitErr) lastBybitErr = `Bybit [${r.retCode}]: ${r.retMsg}`;
-      } catch (e: any) {
-        if (!lastBybitErr) lastBybitErr = `нет связи с Bybit: ${e?.message || e}`;
       }
-    }
-    return { success: false, cancelled: 0, message: lastBybitErr || 'Bybit недоступен' };
+      return { success: false, cancelled: 0, message: lastBybitErr || 'Bybit недоступен' };
+    });
   }
 
   return { success: false, cancelled: 0, message: `снятие тейка для ${creds.exchange} не поддерживается` };
