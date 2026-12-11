@@ -84,7 +84,7 @@ export interface PaperScalpPosition {
   bars_held: number;
   closed_ts?: number;
   exit_price?: number;
-  exit_reason?: 'take_profit' | 'time_exit' | 'trailing' | 'shock';
+  exit_reason?: 'take_profit' | 'time_exit' | 'trailing' | 'shock' | 'external';
   v?: number; // версия правил (нет — версия 1)
   trail_on?: boolean; // трейлинг включён
   ext?: number; // лучшая цена с момента включения трейлинга
@@ -92,6 +92,12 @@ export interface PaperScalpPosition {
   ret?: number; // итог в долях номинала первой ноги, после издержек
   account_id?: string | null; // аккаунт, на котором ведётся позиция (нет — общий скальп до разделения, это основной аккаунт)
   note?: string;
+  // --- реальный скальпинг: позиция с ордерами на бирже ---
+  live?: boolean;
+  trade_id?: number; // номер сделки в trades
+  unit_qty?: number; // объём первой ноги в монетах (доливки — кратно ему)
+  pending_exit?: PaperScalpPosition['exit_reason']; // решение закрыть принято, ордер ещё не исполнен
+  pnl_usd?: number; // фактический итог сделки, $
 }
 
 const ema = (v: number[], n: number) => {

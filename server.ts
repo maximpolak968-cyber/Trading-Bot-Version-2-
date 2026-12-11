@@ -478,6 +478,7 @@ function evaluateFastWsTpExit(wsTick: LiveWsTicker): void {
 
   for (const t of tradesStore) {
     if (!t.is_open || t.pair !== wsTick.pair) continue;
+    if (isLiveScalpTrade(t)) continue; // скальп закрывает только его собственный код
     // Тикер пришёл из Mainnet — по нему нельзя закрывать Testnet-сделки: у тестовой биржи другие цены.
     // Testnet-сделки проверяет основной цикл по Mark Price самой тестовой биржи.
     if (isTestnetTrade(t)) continue;
@@ -3514,7 +3515,7 @@ async function syncPositionsAndHistoryFromExchanges(
             Math.abs(existingOpen.take_profit_abs - existingOpen.open_rate) /
               existingOpen.open_rate <
               TP_MIN_DISTANCE_PCT / 100;
-          if (hasTooCloseAutoTp || forceReanalyzeOpen) {
+          if (!isLiveScalpTrade(existingOpen) && (hasTooCloseAutoTp || forceReanalyzeOpen)) {
             void enrichImportedPositionMtfLevelsAsync(existingOpen.trade_id, acc, pos, creds);
           }
           recalculateTradeMetrics(existingOpen, false);
@@ -3559,6 +3560,7 @@ async function syncPositionsAndHistoryFromExchanges(
           }
           if (
             !isSimulatedTestApiKey(creds.apiKey) &&
+            !isLiveScalpTrade(existingOpen) && // у скальпа нет фиксированного тейка — выход по трейлингу
             !hasActiveLockSibling &&
             existingOpen.campaign_role !== 'insurance' &&
             existingOpen.take_profit_abs > 0 &&
@@ -4350,7 +4352,7 @@ async function applyLegTakeProfit(trade: FreqtradeTrade, context: string): Promi
 async function linkOppositeLegsIntoCampaigns(): Promise<void> {
   const groups = new Map<string, FreqtradeTrade[]>();
   for (const t of tradesStore) {
-    if (!t.is_open) continue;
+    if (!t.is_open || isLiveScalpTrade(t)) continue;
     const key = `${t.account_id || 'master'}|${resolveTradeUserId(t)}|${t.pair}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(t);
@@ -4452,7 +4454,7 @@ async function recalculateOpenTradeTakeProfits(): Promise<void> {
   if (sqliteDb.isMigrationApplied(TP_RECALC_MIGRATION)) return;
   await initializeBotTrades();
   await linkOppositeLegsIntoCampaigns();
-  const candidates = tradesStore.filter((t) => t.is_open);
+  const candidates = tradesStore.filter((t) => t.is_open && !isLiveScalpTrade(t));
   let dcaChanged = 0;
   // Сначала уровни усреднения основных ног: цель страховки берётся из L1 основной
   for (const trade of candidates) {
@@ -4556,6 +4558,408 @@ async function loadPaperScalpUniverse(): Promise<string[]> {
 function paperScalpAccountOf(p: { account_id?: string | null }): string {
   return p.account_id || resolveExchangeAccountRecord('master')?.id || 'master';
 }
+// ============================================================================
+// РЕАЛЬНЫЙ СКАЛЬПИНГ 1H: те же сигналы и те же правила ведения, что у бумажного (src/bot/paperScalp.ts), но с ордерами
+// на бирже. Включается отдельно для каждого аккаунта. Позиция хранится в той же книге (paper_scalp) с пометкой live и
+// номером сделки; сама сделка — обычная запись в trades с меткой SCALP_1H. Хедж-логика такие сделки не трогает, а на
+// монете, где у аккаунта есть хедж, скальп не открывается (и наоборот): в хедж-режиме биржи ноги слились бы.
+// ============================================================================
+const LIVE_SCALP_TAG = 'SCALP_1H';
+/** Сделка реального скальпинга — её ведёт только код ниже */
+function isLiveScalpTrade(t: { enter_tag?: string }): boolean {
+  return String(t.enter_tag || '').startsWith(LIVE_SCALP_TAG);
+}
+const LIVE_SCALP_STAKE_DEFAULT_PCT = 0.15;
+const LIVE_SCALP_STAKE_MIN_PCT = 0.05;
+const LIVE_SCALP_STAKE_MAX_PCT = 0.5;
+const LIVE_SCALP_MAX_ENTRY_DELAY_MS = 12 * 60_000;
+type LiveScalpSettings = { enabled: boolean; stake_pct: number };
+/** Настройки скальпа аккаунта. По умолчанию включён только на тестовых счетах; на реальных деньгах — лишь после включения в панели. */
+function getLiveScalpSettings(acc: ExchangeAccountRecord): LiveScalpSettings {
+  let saved: Partial<LiveScalpSettings> & { testnet?: boolean } = {};
+  try {
+    saved = JSON.parse(sqliteDb.getSetting(`live_scalp:${acc.id}`) || '{}');
+  } catch {
+    saved = {};
+  }
+  const pct = Number(saved.stake_pct);
+  // Включение относится к той сети, для которой его нажали: сменились ключи с тестовых на реальные — нужно включить заново
+  const sameNet = typeof saved.enabled === 'boolean' && saved.testnet === Boolean(acc.is_testnet);
+  return {
+    enabled: sameNet ? Boolean(saved.enabled) : Boolean(acc.is_testnet),
+    stake_pct:
+      Number.isFinite(pct) && pct > 0
+        ? Math.min(LIVE_SCALP_STAKE_MAX_PCT, Math.max(LIVE_SCALP_STAKE_MIN_PCT, pct))
+        : LIVE_SCALP_STAKE_DEFAULT_PCT,
+  };
+}
+const LIVE_SCALP_EXIT_RU: Record<string, string> = {
+  trailing: 'трейлинг',
+  shock: 'защита от новостной свечи',
+  time_exit: 'выход по времени',
+  external: 'закрыта вне скальпа',
+};
+const liveScalpBusy = new Set<number>();
+const liveScalpCloseRetryAt = new Map<number, number>();
+
+function liveScalpAvg(pos: PaperScalpPosition): number {
+  return pos.legs.reduce((s, l) => s + l.size * l.entry, 0) / Math.max(1e-12, pos.legs.reduce((s, l) => s + l.size, 0));
+}
+
+/** Переносит уровни скальпа в карточку сделки: цена включения трейлинга — как цель, стоп трейлинга — как стоп */
+function applyLiveScalpLevels(trade: FreqtradeTrade, pos: PaperScalpPosition): void {
+  trade.tp_manual_override = true; // уровень ведёт скальп, общие пересчёты тейка его не меняют
+  trade.take_profit_abs = roundPrice(liveScalpAvg(pos) + pos.dir * PAPER_SCALP_RULES.trailStartAtr * pos.atr);
+  trade.stop_loss_abs = pos.trail_on ? roundPrice(pos.tp) : 0;
+  trade.sl_manual_override = Boolean(pos.trail_on);
+  trade.planned_dca_levels = [];
+  trade.next_dca_price = undefined;
+  recalculateTradeMetrics(trade, false);
+}
+
+/** Записывает итог закрытой сделки в книгу скальпа */
+function finalizeLiveScalp(pos: PaperScalpPosition, trade: FreqtradeTrade | undefined, reason: NonNullable<PaperScalpPosition['exit_reason']>): void {
+  pos.status = 'closed';
+  pos.exit_reason = reason;
+  pos.pending_exit = undefined;
+  pos.closed_ts = trade?.close_timestamp || Date.now();
+  pos.exit_price = trade?.close_rate || pos.exit_price;
+  pos.pnl_usd = Number((trade?.profit_abs ?? 0).toFixed(4));
+  const unitUsd = (pos.unit_qty || 0) * (pos.legs[0]?.entry || 0);
+  pos.ret = unitUsd > 0 ? Number((pos.pnl_usd / unitUsd).toFixed(6)) : 0;
+  sqliteDb.savePaperScalp(pos);
+}
+
+/** Открывает сделку скальпа на бирже. Возвращает сохранённую позицию или null, если входа не было. */
+async function openLiveScalp(acc: ExchangeAccountRecord, draft: PaperScalpPosition, price: number): Promise<PaperScalpPosition | null> {
+  const creds = getAccountCredentialsFromStore(acc);
+  if (!creds) return null;
+  const scopeId = getTargetAccountIdForRecord(acc);
+  const isShort = draft.dir < 0;
+  const userId = acc.user_id || 'owner';
+  // держим обе стороны монеты: хедж по ней в этот момент открыться не может
+  return withPositionLock(getPosLockKey(acc.id, draft.pair, false), () =>
+    withPositionLock(getPosLockKey(acc.id, draft.pair, true), async () => {
+      const accOpen = tradesStore.filter((t) => t.is_open && tradeMatchesAccount(t, acc, scopeId));
+      if (accOpen.some((t) => t.pair === draft.pair)) return null;
+      const { compoundedBalance: deposit } = getCompoundedAccountBalance(acc.id);
+      if (!(deposit > 0) || !(price > 0)) return null;
+      const usedMargin = accOpen.reduce((s, t) => s + (t.stake_amount || 0), 0);
+      if ((usedMargin / deposit) * 100 >= 40) return null;
+      const leverage = acc.max_leverage || botConfig.leverage || 25;
+      const stake = (deposit * getLiveScalpSettings(acc).stake_pct) / 100;
+      // минимальный ордер биржи — 5$: меньший объём она округлила бы вверх, и риск вырос бы сам собой
+      if (stake * leverage < 6) return null;
+      const order = await dispatchOrderToExchangeAccount(acc, {
+        pair: draft.pair,
+        action: 'OPEN',
+        isShort,
+        quantity: (stake * leverage) / price,
+        referencePrice: price,
+        leverage,
+      });
+      if (!order?.success || !(order.qty > 0)) return null;
+      const entry = order.price > 0 ? order.price : price;
+      const now = Date.now();
+      const nowStr = new Date(now).toISOString().replace('T', ' ').slice(0, 19);
+      const id = nextTradeId++;
+      const [base, quote] = draft.pair.split(':')[0].split('/');
+      const pos: PaperScalpPosition = {
+        ...draft,
+        account_id: acc.id,
+        live: true,
+        trade_id: id,
+        unit_qty: order.qty,
+        legs: [{ size: 1, entry, ts: draft.opened_ts }],
+        tp: entry + draft.dir * PAPER_SCALP_RULES.trailStartAtr * draft.atr,
+      };
+      const realStake = Number(((entry * order.qty) / leverage).toFixed(2));
+      const trade: FreqtradeTrade = {
+        trade_id: id,
+        pair: draft.pair,
+        base_currency: base,
+        quote_currency: quote || 'USDT',
+        is_open: true,
+        is_short: isShort,
+        exchange: acc.exchange,
+        amount: order.qty,
+        initial_amount: order.qty,
+        stake_amount: realStake,
+        initial_stake: realStake,
+        strategy: 'Scalping1H',
+        timeframe: '1h',
+        enter_tag: `${LIVE_SCALP_TAG}_${draft.entry_type === 'spring' ? 'Wyckoff' : 'Pullback'}`,
+        open_date: nowStr,
+        open_timestamp: now,
+        open_rate: roundPrice(entry),
+        initial_open_rate: roundPrice(entry),
+        dca_count: 0,
+        last_dca_date: null,
+        current_rate: roundPrice(entry),
+        close_date: null,
+        close_timestamp: null,
+        close_rate: null,
+        profit_ratio: 0,
+        profit_pct: 0,
+        profit_abs: 0,
+        take_profit_abs: roundPrice(pos.tp),
+        take_profit_pct: 0,
+        tp_manual_override: true,
+        stop_loss_abs: 0,
+        stop_loss_pct: 0,
+        initial_stop_loss_abs: 0,
+        initial_stop_loss_pct: 0,
+        exit_reason: null,
+        leverage,
+        trade_state: 'WAITING_PULLBACK',
+        pullback_min_profit_pct: 0.5,
+        plan_notes: `Скальпинг 1H: ${draft.note || ''}. Выход — трейлинг с +1 ATR от средней, отступ 0.5 ATR`,
+        campaign_role: 'standalone',
+        user_id: userId,
+        account_id: scopeId,
+        account_name: acc.name,
+        orders: [
+          {
+            id: order.order_id || `ord-${id}-0`,
+            step: 0,
+            label: `Скальпинг 1H: вход (${isShort ? 'Шорт' : 'Лонг'})`,
+            side: isShort ? 'short' : 'long',
+            price: entry,
+            amount: order.qty,
+            stake_amount: realStake,
+            timestamp: now,
+            date: nowStr,
+            ...(order.commission_usdt ? { commission_usdt: Number(order.commission_usdt.toFixed(4)) } : {}),
+          } as TradeOrderEntry,
+        ],
+        planned_dca_levels: [],
+      };
+      applyLiveScalpLevels(trade, pos);
+      tradesStore.unshift(trade);
+      sqliteDb.upsertTrade(trade);
+      pos.id = sqliteDb.savePaperScalp(pos);
+      // старый тейк-ордер от прошлой сделки по этой монете закрыл бы скальп раньше времени
+      cancelExchangeTakeProfitOrders(creds, { pair: draft.pair, isShort }).catch(() => {});
+      subscribePairKlineStream(draft.pair, '1h');
+      appendLog(
+        'freqtrade.scalp',
+        'INFO',
+        `⚡ [Скальпинг · ${acc.name}] ${draft.pair} открыт ${isShort ? 'SHORT' : 'LONG'} #${id} @ ${entry}, объём ${order.qty} (маржа ${realStake}$ ×${leverage}): ${draft.note || ''}. Трейлинг включится с ${roundPrice(pos.tp)}.`,
+        { userId }
+      );
+      broadcastTradeLifecycleEvent('trade:opened', trade);
+      scheduleScopeStateSync(userId);
+      return pos;
+    })
+  );
+}
+
+/** Доливка скальпа. true — исполнена, нога позиции получает цену исполнения. */
+async function addLiveScalpLeg(acc: ExchangeAccountRecord, trade: FreqtradeTrade, pos: PaperScalpPosition, price: number): Promise<boolean> {
+  const leg = pos.legs[pos.legs.length - 1];
+  return withPositionLock(getPosLockKey(trade.account_id || 'master', trade.pair, trade.is_short), async () => {
+    if (!trade.is_open) return false;
+    const order = await dispatchOrderToExchangeAccount(acc, {
+      pair: trade.pair,
+      action: 'DCA',
+      isShort: trade.is_short,
+      quantity: leg.size * (pos.unit_qty || 0),
+      referencePrice: price,
+      leverage: trade.leverage,
+    });
+    if (!order?.success || !(order.qty > 0)) return false;
+    const fill = order.price > 0 ? order.price : price;
+    leg.entry = fill;
+    leg.size = order.qty / Math.max(1e-12, pos.unit_qty || order.qty);
+    const oldAmount = trade.amount;
+    const now = Date.now();
+    const nowStr = new Date(now).toISOString().replace('T', ' ').slice(0, 19);
+    trade.open_rate = roundPrice((trade.open_rate * oldAmount + fill * order.qty) / (oldAmount + order.qty));
+    trade.amount = Number((oldAmount + order.qty).toFixed(6));
+    trade.dca_count = (trade.dca_count || 0) + 1;
+    trade.last_dca_date = nowStr;
+    const legStake = Number(((fill * order.qty) / Math.max(1, trade.leverage)).toFixed(2));
+    trade.stake_amount = Number((trade.stake_amount + legStake).toFixed(2));
+    trade.exchange_unrealized_pnl = undefined; // старый PnL биржи — за прежний объём
+    trade.orders.push({
+      id: order.order_id || `ord-${trade.trade_id}-${trade.dca_count}`,
+      step: trade.dca_count,
+      label: `Скальпинг 1H: доливка #${trade.dca_count}`,
+      side: trade.is_short ? 'short' : 'long',
+      price: fill,
+      amount: order.qty,
+      stake_amount: legStake,
+      timestamp: now,
+      date: nowStr,
+      ...(order.commission_usdt ? { commission_usdt: Number(order.commission_usdt.toFixed(4)) } : {}),
+    } as TradeOrderEntry);
+    pos.tp = liveScalpAvg(pos) + pos.dir * PAPER_SCALP_RULES.trailStartAtr * pos.atr;
+    applyLiveScalpLevels(trade, pos);
+    sqliteDb.upsertTrade(trade);
+    appendLog(
+      'freqtrade.scalp',
+      'INFO',
+      `➕ [Скальпинг · ${acc.name}] ${trade.pair} #${trade.trade_id}: доливка #${trade.dca_count} @ ${fill}, объём ${order.qty}. Средняя ${trade.open_rate}, трейлинг с ${trade.take_profit_abs}.`,
+      { userId: acc.user_id || 'owner' }
+    );
+    broadcastTradeLifecycleEvent('trade:updated', trade);
+    return true;
+  });
+}
+
+/** Закрывает сделку скальпа по рынку. Биржа отклонила — решение остаётся в pending_exit, повтор через 30 секунд. */
+async function closeLiveScalp(acc: ExchangeAccountRecord, trade: FreqtradeTrade, pos: PaperScalpPosition, reason: NonNullable<PaperScalpPosition['exit_reason']>): Promise<boolean> {
+  if (pos.pending_exit !== reason) {
+    pos.pending_exit = reason;
+    sqliteDb.savePaperScalp(pos);
+  }
+  if ((liveScalpCloseRetryAt.get(trade.trade_id) || 0) > Date.now()) return false;
+  const done = await withPositionLock(getPosLockKey(trade.account_id || 'master', trade.pair, trade.is_short), async () => {
+    if (!trade.is_open) return true;
+    const order = await dispatchOrderToExchangeAccount(acc, {
+      pair: trade.pair,
+      action: 'CLOSE',
+      isShort: trade.is_short,
+      quantity: trade.amount,
+      referencePrice: trade.current_rate || trade.open_rate,
+      leverage: trade.leverage,
+    });
+    if (!order?.success) {
+      liveScalpCloseRetryAt.set(trade.trade_id, Date.now() + 30_000);
+      return false;
+    }
+    const closePrice = order.price > 0 ? roundPrice(order.price) : trade.current_rate;
+    const closeTs = order.exchange_time > 0 ? order.exchange_time : Date.now();
+    trade.is_open = false;
+    trade.close_rate = closePrice;
+    trade.current_rate = closePrice;
+    trade.close_timestamp = closeTs;
+    trade.close_date = new Date(closeTs).toISOString().replace('T', ' ').slice(0, 19);
+    if (order.open_fee_usdt && order.open_fee_usdt > 0) trade.fee_open = Number(order.open_fee_usdt.toFixed(4));
+    if (order.commission_usdt && order.commission_usdt > 0) trade.fee_close = Number(order.commission_usdt.toFixed(4));
+    if (typeof order.realized_pnl_usdt === 'number') {
+      trade.exchange_realized_pnl = Number((order.realized_pnl_usdt - (trade.fee_open || 0) - (trade.fee_close || 0)).toFixed(4));
+    }
+    trade.exit_reason = `scalp_${reason}`;
+    trade.trade_state = 'CLOSED';
+    recalculateTradeMetrics(trade, false);
+    sqliteDb.upsertTrade(trade);
+    sqliteDb.recordOrder({
+      trade_id: trade.trade_id,
+      pair: trade.pair,
+      order_type: 'market',
+      side: trade.is_short ? 'buy' : 'sell',
+      price: closePrice,
+      amount: trade.amount,
+      cost: Number((closePrice * trade.amount).toFixed(4)),
+      fee: trade.fee_close || 0,
+      realized_pnl: trade.net_profit || trade.profit_abs,
+      action_type: 'SCALP_EXIT',
+      notes: `Скальпинг 1H: ${LIVE_SCALP_EXIT_RU[reason] || reason}`,
+    });
+    cooldownPairs.set(`${acc.id}:${trade.pair}`, Date.now());
+    return true;
+  });
+  if (!done) return false;
+  liveScalpCloseRetryAt.delete(trade.trade_id);
+  finalizeLiveScalp(pos, trade, reason);
+  appendLog(
+    'freqtrade.scalp',
+    'INFO',
+    `🏁 [Скальпинг · ${acc.name}] ${trade.pair} #${trade.trade_id} ${trade.is_short ? 'SHORT' : 'LONG'} закрыт (${LIVE_SCALP_EXIT_RU[reason] || reason}) @ ${trade.close_rate} | PnL ${trade.profit_abs}$ | доливок ${pos.adds}`,
+    { userId: acc.user_id || 'owner' }
+  );
+  broadcastTradeLifecycleEvent('trade:closed', trade);
+  scheduleScopeStateSync(acc.user_id || 'owner');
+  return true;
+}
+
+/** Аккаунт и сделка реальной позиции скальпа; null — вести сейчас нельзя (аккаунт выключен или бот остановлен) */
+function resolveLiveScalp(pos: PaperScalpPosition): { acc: ExchangeAccountRecord; trade: FreqtradeTrade | undefined } | null {
+  const acc = exchangeAccountsStore.find((a) => a.id === pos.account_id);
+  if (!acc || !acc.enabled || isUserBotStopped(acc.user_id || 'owner')) return null;
+  return { acc, trade: tradesStore.find((t) => t.trade_id === pos.trade_id) };
+}
+
+/** Раз в час: ведёт реальную позицию по новым закрытым часам теми же правилами, что бумажную */
+async function manageLiveScalpBars(id: number, closed: RawCandle[]): Promise<void> {
+  if (liveScalpBusy.has(id)) return;
+  liveScalpBusy.add(id);
+  try {
+    let pos = sqliteDb.getPaperScalp(id) as PaperScalpPosition | null; // свежая запись: слежение могло закрыть позицию
+    if (!pos || pos.status !== 'open' || pos.pending_exit) return;
+    const ctx = resolveLiveScalp(pos);
+    if (!ctx?.trade?.is_open) return;
+    const { acc, trade } = ctx;
+    for (let k = 1; k < closed.length; k++) {
+      const bar = closed[k];
+      if (bar.timestamp <= pos.last_bar_ts) continue;
+      const before: PaperScalpPosition = structuredClone(pos);
+      const done = managePaperScalpBar(pos, bar, closed.slice(Math.max(0, k - PAPER_SCALP_RULES.sweepLookback), k));
+      if (done) {
+        const reason = pos.exit_reason || 'time_exit';
+        pos = { ...before, last_bar_ts: pos.last_bar_ts, bars_held: pos.bars_held };
+        await closeLiveScalp(acc, trade, pos, reason);
+        return;
+      }
+      if (pos.legs.length > before.legs.length) {
+        // доливаем только по последнему закрытому часу: после простоя сервера старый сигнал уже не по той цене
+        const isLatest = k === closed.length - 1 && Date.now() - (bar.timestamp + 3_600_000) < LIVE_SCALP_MAX_ENTRY_DELAY_MS;
+        const ok = isLatest && (await addLiveScalpLeg(acc, trade, pos, bar.close));
+        if (!ok) {
+          pos.legs = before.legs;
+          pos.adds = before.adds;
+          pos.touched = before.adds; // уровень пройден — ждём следующий вынос
+          pos.tp = before.tp;
+        }
+      }
+      sqliteDb.savePaperScalp(pos);
+      if (!trade.is_open) return;
+    }
+    applyLiveScalpLevels(trade, pos);
+    sqliteDb.upsertTrade(trade);
+    broadcastTradeLifecycleEvent('trade:updated', trade);
+  } finally {
+    liveScalpBusy.delete(id);
+  }
+}
+
+let liveScalpWatching = false;
+/** Каждые несколько секунд: стоп трейлинга по цене биржи, повтор отклонённых закрытий, закрытия вне скальпа */
+async function watchLiveScalps(): Promise<void> {
+  if (liveScalpWatching || !initializedTrades || botConfig.state === 'stopped') return;
+  liveScalpWatching = true;
+  try {
+    for (const row of sqliteDb.listPaperScalp('open', 5000) as PaperScalpPosition[]) {
+      if (!row.live || !row.id || liveScalpBusy.has(row.id)) continue;
+      const ctx = resolveLiveScalp(row);
+      if (!ctx) continue;
+      const { acc, trade } = ctx;
+      liveScalpBusy.add(row.id);
+      try {
+        if (!trade || !trade.is_open) {
+          finalizeLiveScalp(row, trade, 'external'); // закрыта вручную или на бирже
+          continue;
+        }
+        if (row.pending_exit) {
+          await closeLiveScalp(acc, trade, row, row.pending_exit);
+          continue;
+        }
+        if (!row.trail_on) continue;
+        const quote = getTradeExecutionQuote(trade, true);
+        if (!quote || !(quote.markPrice > 0) || Date.now() - quote.updatedAt > 60_000) continue;
+        if (row.dir > 0 ? quote.markPrice <= row.tp : quote.markPrice >= row.tp) {
+          await closeLiveScalp(acc, trade, row, 'trailing');
+        }
+      } finally {
+        liveScalpBusy.delete(row.id);
+      }
+    }
+  } finally {
+    liveScalpWatching = false;
+  }
+}
+
 /** Сколько монет из общего списка торгуется на бирже каждого аккаунта (для панели) */
 const paperScalpCoinsByAccount = new Map<string, number>();
 
@@ -4628,6 +5032,15 @@ async function runPaperScalpCycle(force = false): Promise<void> {
         // 1) ведём открытые позиции всех аккаунтов по этой монете — по каждому новому закрытому часу
         for (const pos of openAll.filter((p) => p.pair === pair && p.status === 'open')) {
           const accId = paperScalpAccountOf(pos);
+          if (pos.live && pos.id) {
+            await manageLiveScalpBars(pos.id, closed);
+            const fresh = sqliteDb.getPaperScalp(pos.id) as PaperScalpPosition | null;
+            if (!fresh || fresh.status === 'closed') {
+              closedNow++;
+              openByKey.delete(`${accId}|${pair}`);
+            }
+            continue;
+          }
           for (let k = 1; k < closed.length; k++) {
             const bar = closed[k];
             if (bar.timestamp <= pos.last_bar_ts) continue;
@@ -4663,6 +5076,20 @@ async function runPaperScalpCycle(force = false): Promise<void> {
           if (busy.has(`${coinKey(pair)}:${sig.dir}`)) { skippedBusy++; continue; }
           if (sideCount(acc.id, sig.dir) >= PAPER_SCALP_RULES.maxPerSide) continue;
           const np: PaperScalpPosition = { ...openPaperScalpPosition(pair, sig, { timestamp: forming.timestamp, open: forming.open }), account_id: acc.id };
+          if (getLiveScalpSettings(acc).enabled) {
+            // реальный скальп: без паузы входов, не в чёрном списке, монета на аккаунте свободна, сигнал свежий и цена не убежала
+            const late =
+              Date.now() - forming.timestamp > LIVE_SCALP_MAX_ENTRY_DELAY_MS ||
+              Math.abs(forming.close - forming.open) > 0.5 * sig.atr;
+            const userId = acc.user_id || 'owner';
+            if (late || blacklist.includes(pair) || isUserNewEntriesPaused(userId) || isRevokedInviteCabinet(userId)) continue;
+            const livePos = await openLiveScalp(acc, np, forming.close);
+            if (livePos) {
+              opened++;
+              openByKey.set(`${acc.id}|${pair}`, livePos);
+            }
+            continue;
+          }
           np.id = sqliteDb.savePaperScalp(np);
           if (np.id) {
             opened++;
@@ -4797,7 +5224,7 @@ async function runScalpBotCycle(waitForActive = false) {
     await linkOppositeLegsIntoCampaigns().catch(() => {});
 
     const openTrades = tradesStore.filter((t) => {
-      if (!t.is_open) return false;
+      if (!t.is_open || isLiveScalpTrade(t)) return false; // скальп ведёт свой код (watchLiveScalps / runPaperScalpCycle)
       const matchedAcc = resolveExchangeAccountRecord(t.account_id || 'master');
       return Boolean(
         matchedAcc &&
@@ -6196,7 +6623,7 @@ async function runScalpBotCycle(waitForActive = false) {
         const accScopeId = getTargetAccountIdForRecord(acc);
         const accOpen = tradesStore.filter((t) => t.is_open && tradeMatchesAccount(t, acc, accScopeId));
         if (accOpen.some((t) => t.pair === pair)) return (bumpStat(acc.id, 'pairAlreadyOpen'), false);
-        if (accOpen.length >= botConfig.max_open_trades) return (bumpStat(acc.id, 'maxOpenTrades'), false);
+        if (accOpen.filter((t) => !isLiveScalpTrade(t)).length >= botConfig.max_open_trades) return (bumpStat(acc.id, 'maxOpenTrades'), false);
         const { compoundedBalance: accDeposit } = getCompoundedAccountBalance(acc.id);
         const accUsedMargin = accOpen.reduce((sum, t) => sum + t.stake_amount, 0);
         const ok = accDeposit > 0 && (accUsedMargin / accDeposit) * 100 < 40.0;
@@ -6210,7 +6637,7 @@ async function runScalpBotCycle(waitForActive = false) {
           if ((openedPerAccount.get(acc.id) || 0) >= 3) return false;
           const accScopeId = getTargetAccountIdForRecord(acc);
           const accOpenCount = tradesStore.filter(
-            (t) => t.is_open && tradeMatchesAccount(t, acc, accScopeId)
+            (t) => t.is_open && !isLiveScalpTrade(t) && tradeMatchesAccount(t, acc, accScopeId)
           ).length;
           return accOpenCount < botConfig.max_open_trades;
         });
@@ -6325,7 +6752,7 @@ async function runScalpBotCycle(waitForActive = false) {
         const accScopeId = getTargetAccountIdForRecord(acc);
         const accOpen = tradesStore.filter((t) => t.is_open && tradeMatchesAccount(t, acc, accScopeId));
         if (accOpen.some((t) => t.pair === pair)) continue;
-        if (accOpen.length + 2 > botConfig.max_open_trades) continue;
+        if (accOpen.filter((t) => !isLiveScalpTrade(t)).length + 2 > botConfig.max_open_trades) continue;
         const { compoundedBalance: accDeposit } = getCompoundedAccountBalance(acc.id);
         const accUsedMargin = accOpen.reduce((sum, t) => sum + t.stake_amount, 0);
         if (accDeposit <= 0 || (accUsedMargin / accDeposit) * 100 >= 40.0) continue;
@@ -6587,6 +7014,13 @@ async function createScalpBotPosition(
   const accLockKey = getPosLockKey(targetExchangeAcc.id, cleanPair, isShort);
 
   const createdTrade = await withPositionLock(accLockKey, async () => {
+    if (
+      tradesStore.some(
+        (t) => t.is_open && isLiveScalpTrade(t) && t.pair === cleanPair && tradeMatchesAccount(t, targetExchangeAcc, targetAccId)
+      )
+    ) {
+      throw new Error(`По ${cleanPair} открыт скальп — вторая сделка по этой монете откроется после его закрытия`);
+    }
     // Защита от дублирования: не открывать вторую сделку в ту же сторону на одной и той же монете для одного аккаунта
     const existingSameSide = tradesStore.find(
       (t) =>
@@ -7011,10 +7445,14 @@ async function startServer() {
       .catch((err) => console.error('pnl sync error:', err));
   }, 3_600_000);
 
-  // Бумажный скальпинг 1H: проверка раз в 5 минут, работа — раз в час после закрытия свечи
+  // Скальпинг 1H: проверка раз в минуту, работа — раз в час после закрытия свечи (чем раньше вход, тем ближе к цене сигнала)
   setInterval(() => {
     runPaperScalpCycle().catch((err) => console.error('paper scalp error:', err));
-  }, 5 * 60_000);
+  }, 60_000);
+  // Реальный скальпинг: стоп трейлинга по цене биржи
+  setInterval(() => {
+    watchLiveScalps().catch((err) => console.error('live scalp watch error:', err));
+  }, 3_000);
   setTimeout(() => {
     runPaperScalpCycle().catch((err) => console.error('paper scalp error:', err));
   }, 2 * 60_000);
@@ -7096,6 +7534,18 @@ async function startServer() {
     const closedRows = (sqliteDb.listPaperScalp('closed', 20000) as PaperScalpPosition[]).filter(inView).slice(0, 2000);
     const openOut = await Promise.all(
       openRows.map(async (p) => {
+        const liveTrade = p.live ? tradesStore.find((t) => t.trade_id === p.trade_id) : undefined;
+        if (liveTrade) {
+          const unitUsd = (p.unit_qty || 0) * p.legs[0].entry;
+          return {
+            ...p,
+            price: liveTrade.current_rate,
+            avg_entry: liveTrade.open_rate,
+            units: p.legs.reduce((s, l) => s + l.size, 0),
+            floating: unitUsd > 0 ? (liveTrade.profit_abs || 0) / unitUsd : 0,
+            floating_usd: liveTrade.profit_abs || 0,
+          };
+        }
         let px = tickerCache.get(p.pair)?.price || 0;
         if (!(px > 0)) {
           try { const { candles } = await fetchRealCandles(p.pair, '1h', 60); px = candles[candles.length - 1]?.close || 0; } catch { px = 0; }
@@ -7106,16 +7556,31 @@ async function startServer() {
         return { ...p, price: px, avg_entry: avg, units, floating: fl, floating_usd: fl * U };
       })
     );
-    const closedV2 = closedRows.filter((p) => p.v === 2); // итоги — только по текущим правилам
+    const closedV2 = closedRows.filter((p) => p.v === 2 && !p.live); // итоги бумажного — только по текущим правилам
+    const closedLive = closedRows.filter((p) => p.live);
+    const openLive = openOut.filter((p) => p.live);
     const rets = closedV2.map((p) => p.ret || 0);
     const months = new Map<string, number>();
     for (const p of closedV2) { const m = new Date(p.closed_ts || 0).toISOString().slice(0, 7); months.set(m, (months.get(m) || 0) + (p.ret || 0) * U); }
     res.json({
-      started_at: Math.min(paperScalpStartedAt, ...closedV2.map((p) => p.opened_ts), ...openRows.filter((p) => p.v === 2).map((p) => p.opened_ts)),
+      started_at: Math.min(paperScalpStartedAt, ...closedV2.map((p) => p.opened_ts), ...openRows.filter((p) => p.v === 2 && !p.live).map((p) => p.opened_ts)),
+      live: viewAcc
+        ? {
+            ...getLiveScalpSettings(viewAcc),
+            is_testnet: Boolean(viewAcc.is_testnet),
+            stake_usd: Number(((getCompoundedAccountBalance(viewAcc.id).compoundedBalance * getLiveScalpSettings(viewAcc).stake_pct) / 100).toFixed(2)),
+            leverage: viewAcc.max_leverage || botConfig.leverage || 25,
+            open: openLive.length,
+            floating_usd: openLive.reduce((a, p) => a + (p.floating_usd || 0), 0),
+            closed: closedLive.length,
+            wins: closedLive.filter((p) => (p.pnl_usd || 0) > 0).length,
+            total_usd: closedLive.reduce((a, p) => a + (p.pnl_usd || 0), 0),
+          }
+        : null,
       rules: PAPER_SCALP_RULES,
       coins: viewAcc ? paperScalpCoinsByAccount.get(viewAcc.id) ?? paperScalpUniverse.length : 0,
       account: viewAcc ? { id: viewAcc.id, name: viewAcc.name, exchange: viewAcc.exchange } : null,
-      legacy_closed: closedRows.length - closedV2.length,
+      legacy_closed: closedRows.length - closedV2.length - closedLive.length,
       unit_usd: U,
       open: openOut,
       closed: closedRows.slice(0, 200),
@@ -7124,7 +7589,7 @@ async function startServer() {
         wins: rets.filter((r) => r > 0).length,
         avg_ret: rets.length ? rets.reduce((a, b) => a + b, 0) / rets.length : 0,
         total_usd: rets.reduce((a, b) => a + b, 0) * U,
-        floating_usd: openOut.filter((p) => p.v === 2).reduce((a, p) => a + p.floating_usd, 0),
+        floating_usd: openOut.filter((p) => p.v === 2 && !p.live).reduce((a, p) => a + p.floating_usd, 0),
         by_month: [...months.entries()].sort().map(([m, usd]) => ({ month: m, usd })),
         by_entry: Object.fromEntries(
           (['pullback', 'spring'] as const).map((e) => {
@@ -7134,6 +7599,36 @@ async function startServer() {
         ),
       },
     });
+  });
+
+  // Включение реального скальпа и размер входа на аккаунте
+  app.post('/api/v1/scalp_settings', (req, res) => {
+    const auth = requireAuth(req, res);
+    if (!auth) return;
+    const { account_id, enabled, stake_pct } = req.body || {};
+    const acc = getAccountsForUser(auth).find((a) => a.id === String(account_id || ''));
+    if (!acc) {
+      res.status(403).json({ error: 'Нет доступа к этому аккаунту' });
+      return;
+    }
+    const next = getLiveScalpSettings(acc);
+    if (typeof enabled === 'boolean') next.enabled = enabled;
+    if (stake_pct !== undefined) {
+      const pct = Number(stake_pct);
+      if (!(pct >= LIVE_SCALP_STAKE_MIN_PCT && pct <= LIVE_SCALP_STAKE_MAX_PCT)) {
+        res.status(400).json({ error: `Размер входа — от ${LIVE_SCALP_STAKE_MIN_PCT}% до ${LIVE_SCALP_STAKE_MAX_PCT}% депозита` });
+        return;
+      }
+      next.stake_pct = pct;
+    }
+    sqliteDb.setSetting(`live_scalp:${acc.id}`, JSON.stringify({ ...next, testnet: Boolean(acc.is_testnet) }));
+    appendLog(
+      'freqtrade.scalp',
+      'INFO',
+      `⚙️ [Скальпинг · ${acc.name}] реальные сделки ${next.enabled ? 'ВКЛЮЧЕНЫ' : 'выключены'}, вход ${next.stake_pct}% депозита`,
+      { userId: auth.userId }
+    );
+    res.json(next);
   });
 
   // Журнал сигналов разворота бота: что он видел, на что действовал и чем это закончилось
@@ -8729,6 +9224,10 @@ async function startServer() {
       return;
     }
 
+    if (isLiveScalpTrade(trade) && ['tp', 'sl', 'dca'].includes(String(level_type))) {
+      res.status(400).json({ error: 'Уровни скальпа ведёт бот (трейлинг). Закрыть сделку можно кнопкой Close.' });
+      return;
+    }
     recalculateTradeMetrics(trade, false);
     let prevPrice = 0;
     let effectivePrice = requestedPrice;
