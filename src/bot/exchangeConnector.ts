@@ -4,6 +4,7 @@ import {
   getBinanceWsRpcClient,
   getBybitWsTradeClient,
   waitForWsOrderFill,
+  binanceCommissionToUsdt,
   stopPrivateUserStream,
   getWsAccountLiveState,
   setWsAccountLiveState,
@@ -1014,6 +1015,7 @@ export async function ensureExchangeHedgeMode(
         );
         if (res.statusCode === 200 || res.data.includes('-4059')) {
           binanceDualSideCache.set(cleanKey, { dualSide: true, updatedAt: Date.now() });
+          binanceDualSideCache.set(`${cleanKey}:${baseUrl}`, { dualSide: true, updatedAt: Date.now() });
           return { enabled: true, message: 'Binance Hedge Mode (dualSidePosition=true) включен' };
         }
         if (res.data.includes('-2015')) continue;
@@ -1230,6 +1232,79 @@ function getBinanceCandidateHosts(apiKey: string, isTestnet?: boolean): string[]
   return [...unbanned, ...banned];
 }
 
+/** Ордер ушёл на биржу, но ответа нет и узнать его судьбу не удалось: повторно отправлять нельзя */
+class OrderStatusUnknownError extends Error {}
+
+/** Ответ, после которого неизвестно, исполнился ли ордер (таймаут, обрыв связи, «execution status unknown») */
+export function isAmbiguousOrderReply(statusCode: number, body: string): boolean {
+  return statusCode === 408 || statusCode >= 500 || /"code":\s*-100[67]\b/.test(body);
+}
+
+/** Ищет ордер Binance по нашему id. absent — биржа дважды подтвердила, что такого ордера нет. */
+async function findBinanceOrderByClientId(
+  apiKey: string,
+  apiSecret: string,
+  symbol: string,
+  clientOrderId: string,
+  baseUrl: string
+): Promise<{ state: 'found'; data: string } | { state: 'absent' } | { state: 'unknown' }> {
+  let absentCount = 0;
+  let lastFound = '';
+  for (const delayMs of [300, 700, 1500, 2500]) {
+    await new Promise((r) => setTimeout(r, delayMs));
+    try {
+      const ts = await getBinanceTimestamp(false, baseUrl);
+      const q = `symbol=${symbol}&origClientOrderId=${clientOrderId}&timestamp=${ts}&recvWindow=10000`;
+      const res = await makeHttpsRequest(
+        `${baseUrl}/fapi/v1/order?${q}&signature=${signBinanceFuturesQuery(q, apiSecret)}`,
+        { method: 'GET', headers: { 'X-MBX-APIKEY': apiKey }, timeoutMs: 4000 }
+      );
+      if (res.statusCode === 200) {
+        lastFound = res.data;
+        const st = String(JSON.parse(res.data)?.status || '');
+        if (st !== 'NEW' && st !== 'PARTIALLY_FILLED') return { state: 'found', data: res.data };
+      } else if (res.data.includes('-2013')) {
+        absentCount++;
+        if (absentCount >= 2 && !lastFound) return { state: 'absent' };
+      } else if (res.data.includes('-1021')) {
+        await getBinanceTimestamp(true, baseUrl);
+      }
+    } catch {
+      // следующая попытка
+    }
+  }
+  return lastFound ? { state: 'found', data: lastFound } : { state: 'unknown' };
+}
+
+/** Размер позиции этой стороны на Binance прямо сейчас; null — узнать не удалось */
+async function getBinancePositionSize(
+  apiKey: string,
+  apiSecret: string,
+  symbol: string,
+  isShort: boolean,
+  baseUrl: string
+): Promise<number | null> {
+  try {
+    const ts = await getBinanceTimestamp(false, baseUrl);
+    const q = `symbol=${symbol}&timestamp=${ts}&recvWindow=10000`;
+    const res = await makeHttpsRequest(
+      `${baseUrl}/fapi/v2/positionRisk?${q}&signature=${signBinanceFuturesQuery(q, apiSecret)}`,
+      { method: 'GET', headers: { 'X-MBX-APIKEY': apiKey }, timeoutMs: 4000 }
+    );
+    if (res.statusCode !== 200) return null;
+    const list = JSON.parse(res.data);
+    if (!Array.isArray(list)) return null;
+    return list.reduce((sum: number, p: any) => {
+      const amt = Number(p.positionAmt || 0);
+      const ps = String(p.positionSide || 'BOTH').toUpperCase();
+      const short = ps === 'SHORT' || (ps === 'BOTH' && amt < 0);
+      return short === isShort ? sum + Math.abs(amt) : sum;
+    }, 0);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Исполняет реальный фьючерсный рыночный ордер (OPEN / DCA / CLOSE) на подключенной бирже.
  * Поддерживает Binance USDT-M Futures (Mainnet + Testnet), Bybit V5 Linear (Mainnet + Testnet + Demo),
@@ -1302,6 +1377,8 @@ export async function executeExchangeFuturesOrder(
       code: 0,
       message: 'Ошибка Binance Futures',
     };
+    // Свой id ордера, один на все попытки: если ответ не дошёл, по нему узнаём судьбу ордера, а не шлём второй
+    const binanceClientOrderId = `fqn${Date.now().toString(36)}${crypto.randomBytes(6).toString('hex')}`;
 
     for (const baseUrl of candidateHosts) {
       try {
@@ -1329,8 +1406,10 @@ export async function executeExchangeFuturesOrder(
             type: 'MARKET',
             quantity: qtyStr,
             newOrderRespType: 'RESULT',
+            newClientOrderId: binanceClientOrderId,
             timestamp: ts,
-            recvWindow: 10000,
+            // меньше нашего таймаута ответа: опоздавший ордер биржа сама отклонит
+            recvWindow: 5000,
           };
           if (useDualSide) {
             p.positionSide = params.isShort ? 'SHORT' : 'LONG';
@@ -1348,13 +1427,14 @@ export async function executeExchangeFuturesOrder(
           qp.set('type', 'MARKET');
           qp.set('quantity', qtyStr);
           qp.set('newOrderRespType', 'RESULT');
+          qp.set('newClientOrderId', binanceClientOrderId);
           if (useDualSide) {
             qp.set('positionSide', params.isShort ? 'SHORT' : 'LONG');
           } else if (isClose) {
             qp.set('reduceOnly', 'true');
           }
           qp.set('timestamp', String(ts));
-          qp.set('recvWindow', '10000');
+          qp.set('recvWindow', '5000');
           return qp.toString();
         };
 
@@ -1372,22 +1452,53 @@ export async function executeExchangeFuturesOrder(
               latencyMs: wsOrdRes.latencyMs,
             };
           }
-          if (wsOrdRes.error && wsOrdRes.status !== 503 && wsOrdRes.status !== 408) {
-            return {
-              statusCode: wsOrdRes.status,
-              data: JSON.stringify(wsOrdRes.error),
-              latencyMs: wsOrdRes.latencyMs,
-            };
+          const wsErrBody = JSON.stringify(wsOrdRes.error || {});
+          const wsAmbiguous = isAmbiguousOrderReply(wsOrdRes.status, wsErrBody);
+          if (wsOrdRes.error && !wsAmbiguous) {
+            return { statusCode: wsOrdRes.status, data: wsErrBody, latencyMs: wsOrdRes.latencyMs };
           }
+
+          // Ордер мог исполниться, хотя ответа нет. Сначала спрашиваем биржу: повтор вслепую открыл бы вторую позицию.
+          const resolveUnknownOrder = async (): Promise<string | null> => {
+            const found = await findBinanceOrderByClientId(
+              cleanKey,
+              cleanSecret,
+              symbol,
+              binanceClientOrderId,
+              baseUrl
+            );
+            if (found.state === 'found') return found.data;
+            if (found.state === 'absent') return null;
+            throw new OrderStatusUnknownError(
+              `Binance не ответил, статус ордера ${binanceClientOrderId} неизвестен. Повторно не отправлен, чтобы не открыть вторую позицию.`
+            );
+          };
+          if (wsOrdRes.sent !== false) {
+            const existing = await resolveUnknownOrder();
+            if (existing) return { statusCode: 200, data: existing, latencyMs: wsOrdRes.latencyMs };
+          }
+
           const query = await buildOrderQuery(useDualSide, qtyStr);
           const signature = signBinanceFuturesQuery(query, cleanSecret);
-          return makeHttpsRequest(`${baseUrl}/fapi/v1/order?${query}&signature=${signature}`, {
-            method: 'POST',
-            headers: {
-              'X-MBX-APIKEY': cleanKey,
-              'Content-Type': 'application/json',
-            },
-          });
+          const restRes = await makeHttpsRequest(
+            `${baseUrl}/fapi/v1/order?${query}&signature=${signature}`,
+            {
+              method: 'POST',
+              headers: {
+                'X-MBX-APIKEY': cleanKey,
+                'Content-Type': 'application/json',
+              },
+            }
+          ).catch((e: any) => ({
+            statusCode: 408,
+            data: JSON.stringify({ code: -1007, msg: e?.message || 'Нет ответа' }),
+            latencyMs: 0,
+          }));
+          if (isAmbiguousOrderReply(restRes.statusCode, restRes.data)) {
+            const existing = await resolveUnknownOrder();
+            if (existing) return { statusCode: 200, data: existing, latencyMs: restRes.latencyMs };
+          }
+          return restRes;
         };
 
         let res = await sendBinanceMarketOrder(activeDualSide, formattedQtyStr);
@@ -1408,6 +1519,22 @@ export async function executeExchangeFuturesOrder(
         if (res.statusCode !== 200 && res.data.includes('-4061')) {
           activeDualSide = !activeDualSide;
           binanceDualSideCache.set(cleanKey, { dualSide: activeDualSide, updatedAt: Date.now() });
+          binanceDualSideCache.set(`${cleanKey}:${baseUrl}`, {
+            dualSide: activeDualSide,
+            updatedAt: Date.now(),
+          });
+          // Счёт оказался в One-Way: открытие без стороны позиции закрыло бы вторую ногу, если она есть
+          const oppositeSize =
+            !activeDualSide && !isClose
+              ? await getBinancePositionSize(cleanKey, cleanSecret, symbol, !params.isShort, baseUrl)
+              : 0;
+          if (oppositeSize !== 0) {
+            lastFormattedErr = {
+              code: -4061,
+              message: `Binance: счёт в режиме One-Way, по ${symbol} есть встречная позиция. Ордер не отправлен, чтобы её не закрыть.`,
+            };
+            break;
+          }
           res = await sendBinanceMarketOrder(activeDualSide, formattedQtyStr);
         }
 
@@ -1446,7 +1573,42 @@ export async function executeExchangeFuturesOrder(
         }
 
         // Если при закрытии (CLOSE) вернулась ошибка -2022 ReduceOnly Order is rejected
+        // Отказ бывает и когда объём больше остатка позиции: закрытой считаем, только если на бирже её точно нет
         if (isClose && res.statusCode !== 200 && res.data.includes('-2022')) {
+          const leftSize = await getBinancePositionSize(
+            cleanKey,
+            cleanSecret,
+            symbol,
+            Boolean(params.isShort),
+            baseUrl
+          );
+          if (leftSize === null) {
+            lastFormattedErr = formatBinanceApiError(res.statusCode, res.data);
+            break;
+          }
+          if (leftSize > 0) {
+            formattedQtyStr = await formatBinanceFuturesQuantity(
+              symbol,
+              leftSize,
+              params.referencePrice,
+              true,
+              baseUrl
+            );
+            res = await sendBinanceMarketOrder(activeDualSide, formattedQtyStr);
+          }
+        }
+        if (isClose && res.statusCode !== 200 && res.data.includes('-2022')) {
+          const stillOpen = await getBinancePositionSize(
+            cleanKey,
+            cleanSecret,
+            symbol,
+            Boolean(params.isShort),
+            baseUrl
+          );
+          if (stillOpen !== 0) {
+            lastFormattedErr = formatBinanceApiError(res.statusCode, res.data);
+            break;
+          }
           binanceHostCache.set(cleanKey, baseUrl);
           return {
             success: true,
@@ -1466,6 +1628,17 @@ export async function executeExchangeFuturesOrder(
           binancePositionsCache.delete(cleanKey);
           binanceClosedPnlCache.delete(cleanKey);
           const data = JSON.parse(res.data);
+          // Ордер принят, но не исполнен ни на монету (нет встречных заявок): сделки нет
+          if (
+            ['EXPIRED', 'EXPIRED_IN_MATCH', 'CANCELED', 'REJECTED'].includes(String(data.status || '')) &&
+            !(Number(data.executedQty || 0) > 0)
+          ) {
+            lastFormattedErr = {
+              code: 0,
+              message: `Binance: ордер ${symbol} не исполнен (${data.status}), сделки нет`,
+            };
+            break;
+          }
           const orderIdStr = String(data.orderId || `bn-${Date.now()}`);
           let avgPrice =
             Number(data.avgPrice || 0) > 0 ? Number(data.avgPrice) : params.referencePrice;
@@ -1520,7 +1693,11 @@ export async function executeExchangeFuturesOrder(
                       totalQty += fQty;
                       totalNotional += fQty * fPrice;
                     }
-                    totalFee += Math.abs(Number(f.commission || 0));
+                    totalFee += binanceCommissionToUsdt(
+                      Number(f.commission || 0),
+                      f.commissionAsset,
+                      fQty * fPrice
+                    );
                     totalRealized += Number(f.realizedPnl || 0);
                     if (Number(f.time || 0) > latestTime) {
                       latestTime = Number(f.time);
@@ -1609,6 +1786,7 @@ export async function executeExchangeFuturesOrder(
           code: 500,
           message: `Ошибка соединения с Binance Futures при отправке ордера: ${e?.message || 'Сеть недоступна'}`,
         };
+        if (e instanceof OrderStatusUnknownError) break;
       }
     }
 
@@ -1687,18 +1865,24 @@ export async function executeExchangeFuturesOrder(
 
           // 2. Прозрачный HTTPS REST fallback (если WS Trade недоступен на Demo/сети)
           const bodyStr = JSON.stringify(bodyObj);
-          const signature = signBybitV5(timestamp, cleanKey, recvWindow, bodyStr, cleanSecret);
-          return makeHttpsRequest(`${baseUrl}/v5/order/create`, {
-            method: 'POST',
-            headers: {
-              'X-BAPI-API-KEY': cleanKey,
-              'X-BAPI-TIMESTAMP': timestamp,
-              'X-BAPI-SIGN': signature,
-              'X-BAPI-RECV-WINDOW': recvWindow,
-              'Content-Type': 'application/json',
-            },
-            body: bodyStr,
-          });
+          const sendRest = async () => {
+            // подпись на момент отправки: после ожидания ответа по WS старая метка времени могла устареть
+            const restTs = await getBybitTimestamp(baseUrl, false);
+            return makeHttpsRequest(`${baseUrl}/v5/order/create`, {
+              method: 'POST',
+              headers: {
+                'X-BAPI-API-KEY': cleanKey,
+                'X-BAPI-TIMESTAMP': restTs,
+                'X-BAPI-SIGN': signBybitV5(restTs, cleanKey, recvWindow, bodyStr, cleanSecret),
+                'X-BAPI-RECV-WINDOW': recvWindow,
+                'Content-Type': 'application/json',
+              },
+              body: bodyStr,
+            });
+          };
+          // Обрыв связи: повторяем один раз. Id ордера тот же, поэтому второй позиции не будет (110072).
+          const first = await sendRest().catch(() => null);
+          return first && first.statusCode < 500 ? first : sendRest();
         };
 
         const cachedHedge = bybitHedgeModeCache.get(cleanKey) === true;

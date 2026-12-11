@@ -543,6 +543,57 @@ const pendingOrderFillWaiters = new Map<
   Array<{ resolve: (evt: WsOrderFillEvent | null) => void; timer: ReturnType<typeof setTimeout> }>
 >();
 
+/** Сумма всех частичных исполнений одного ордера */
+interface OrderFillTotals {
+  qty: number;
+  notional: number;
+  fee: number;
+  realizedPnl: number;
+  execIds: Set<string>;
+  ts: number;
+}
+const orderFillTotalsByKey = new Map<string, OrderFillTotals>();
+
+/**
+ * Рыночный ордер на реальном рынке обычно исполняется несколькими частями, и биржа присылает событие на каждую:
+ * комиссия и прибыль в событии — только за эту часть. Складываем части по id ордера (повтор события не считаем).
+ */
+export function accumulateOrderFill(
+  key: string,
+  execId: string,
+  fill: { price: number; qty: number; fee: number; realizedPnl?: number }
+): { qty: number; avgPrice: number; fee: number; realizedPnl: number } {
+  let t = orderFillTotalsByKey.get(key);
+  if (!t) {
+    t = { qty: 0, notional: 0, fee: 0, realizedPnl: 0, execIds: new Set(), ts: Date.now() };
+    orderFillTotalsByKey.set(key, t);
+    if (orderFillTotalsByKey.size > 500) {
+      const cutoff = Date.now() - 10 * 60_000;
+      for (const [k, v] of orderFillTotalsByKey) if (v.ts < cutoff) orderFillTotalsByKey.delete(k);
+    }
+  }
+  if (!execId || !t.execIds.has(execId)) {
+    if (execId) t.execIds.add(execId);
+    t.qty += fill.qty;
+    t.notional += fill.qty * fill.price;
+    t.fee += fill.fee;
+    t.realizedPnl += fill.realizedPnl || 0;
+  }
+  t.ts = Date.now();
+  return {
+    qty: Number(t.qty.toFixed(8)),
+    avgPrice: t.qty > 0 ? Number((t.notional / t.qty).toPrecision(8)) : fill.price,
+    fee: t.fee,
+    realizedPnl: t.realizedPnl,
+  };
+}
+
+/** Комиссия в USDT. При оплате комиссии в BNB биржа присылает её в BNB — тогда считаем по тарифу со скидкой 10%. */
+export function binanceCommissionToUsdt(commission: number, asset: unknown, notional: number): number {
+  const a = String(asset || 'USDT').toUpperCase();
+  return a.includes('USD') ? Math.abs(commission) : Math.abs(notional) * 0.00045;
+}
+
 function recordOrderFillFromWs(evt: WsOrderFillEvent): void {
   if (!evt.orderId) return;
   const key = `${evt.exchange}:${evt.apiKey}:${evt.orderId}`;
@@ -1180,6 +1231,8 @@ class BinanceWsRpcConnection {
     result?: any;
     error?: { code: number; msg: string };
     latencyMs: number;
+    /** false — запрос точно не ушёл на биржу (нет соединения) */
+    sent?: boolean;
   }> {
     const connected = await this.ensureConnected(Math.min(4500, timeoutMs));
     if (!connected || !this.ws) {
@@ -1187,6 +1240,7 @@ class BinanceWsRpcConnection {
         status: 503,
         error: { code: -1001, msg: 'Unable to open Binance Futures WebSocket API' },
         latencyMs: 0,
+        sent: false,
       };
     }
 
@@ -1238,6 +1292,7 @@ class BinanceWsRpcConnection {
           status: 500,
           error: { code: -1001, msg: e?.message || 'WebSocket send error' },
           latencyMs: Date.now() - startedAt,
+          sent: false,
         });
       }
     });
@@ -1631,7 +1686,8 @@ export async function ensureBinancePrivateUserStream(
   const isTestnet = baseUrl.includes('testnet');
   const streamUrl = isTestnet
     ? `wss://stream.binancefuture.com/ws/${listenKey}`
-    : `wss://fstream.binance.com/ws/${listenKey}`;
+    : // с 23.04.2026 события счёта приходят только по адресу /private, старый /ws открывается, но молчит
+      `wss://fstream.binance.com/private/ws/${listenKey}`;
 
   try {
     const ws = new WebSocket(streamUrl);
@@ -1813,10 +1869,21 @@ export async function ensureBinancePrivateUserStream(
           if (o.X === 'FILLED' || o.x === 'TRADE') {
             const sym = String(o.s || '').toUpperCase();
             const orderId = String(o.i || `${sym}-${msg.E || Date.now()}`);
-            const realizedPnl = Number(o.rp || 0);
             const qty = Math.abs(Number(o.z || o.l || 0));
             const avgPrice = Number(o.ap || o.L || 0);
-            const fee = Math.abs(Number(o.n || 0));
+            // rp и n в событии — только за последнюю часть: складываем по всему ордеру
+            const lastQty = Math.abs(Number(o.l || 0));
+            const lastPrice = Number(o.L || avgPrice || 0);
+            const totals = accumulateOrderFill(`binance:${apiKey}:${orderId}`, o.t ? String(o.t) : '', {
+              price: lastPrice,
+              qty: lastQty,
+              fee: binanceCommissionToUsdt(Number(o.n || 0), o.N, lastQty * lastPrice),
+              realizedPnl: Number(o.rp || 0),
+            });
+            // поток мог подключиться посреди ордера: без всех частей комиссию оцениваем по тарифу, прибыль не передаём
+            const allPartsSeen = totals.qty >= qty * 0.999;
+            const realizedPnl = totals.realizedPnl;
+            const fee = allPartsSeen ? totals.fee : avgPrice * qty * 0.0005;
             const tradeTime = Number(o.T || msg.E || Date.now());
             const side = String(o.S || '').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
             const ps = String(o.ps || '').toUpperCase();
@@ -1842,7 +1909,8 @@ export async function ensureBinancePrivateUserStream(
                 avgPrice,
                 qty,
                 fee,
-                realizedPnl: Math.abs(realizedPnl) > 1e-8 || isReduceOnly ? realizedPnl : undefined,
+                realizedPnl:
+                  allPartsSeen && (Math.abs(realizedPnl) > 1e-8 || isReduceOnly) ? realizedPnl : undefined,
                 isCloseFill: isReduceOnly,
                 tradeTime,
               };
@@ -1852,7 +1920,7 @@ export async function ensureBinancePrivateUserStream(
               }
             }
 
-            if (isSupportedFuturesSymbol(sym) && Math.abs(realizedPnl) > 1e-8 && qty > 0 && avgPrice > 0) {
+            if (isSupportedFuturesSymbol(sym) && allPartsSeen && Math.abs(realizedPnl) > 1e-8 && qty > 0 && avgPrice > 0) {
               const rawEntry = isShort
                 ? avgPrice + realizedPnl / qty
                 : avgPrice - realizedPnl / qty;
@@ -2116,7 +2184,19 @@ export function ensureBybitPrivateUserStream(
             const isShort = isCloseFill ? side === 'BUY' : side === 'SELL';
             const execTime = Number(e.execTime || Date.now());
 
-            if (orderId && execPrice > 0 && execQty > 0 && leavesQty <= 1e-8) {
+            // событие — только одна часть исполнения: объём, цена и комиссия нужны по всему ордеру
+            const totals =
+              orderId && execPrice > 0 && execQty > 0
+                ? accumulateOrderFill(`bybit:${apiKey}:${orderId}`, String(e.execId || ''), {
+                    price: execPrice,
+                    qty: execQty,
+                    fee: execFee,
+                  })
+                : null;
+            const orderQty = Math.abs(Number(e.orderQty || 0));
+            const allPartsSeen = Boolean(totals) && (!(orderQty > 0) || totals!.qty >= orderQty * 0.999);
+
+            if (totals && allPartsSeen && leavesQty <= 1e-8) {
               const evt: WsOrderFillEvent = {
                 exchange: 'bybit',
                 apiKey,
@@ -2125,9 +2205,9 @@ export function ensureBybitPrivateUserStream(
                 pair: cleanSymbolToPair(sym),
                 side,
                 isShort,
-                avgPrice: execPrice,
-                qty: execQty,
-                fee: execFee,
+                avgPrice: totals.avgPrice,
+                qty: totals.qty,
+                fee: totals.fee,
                 closedSize,
                 isCloseFill,
                 tradeTime: execTime,
