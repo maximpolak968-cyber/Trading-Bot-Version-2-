@@ -3011,6 +3011,14 @@ function getMasterScopeOwnerAccounts(): ExchangeAccountRecord[] {
   return exchangeAccountsStore.filter((a) => a.enabled && (a.user_id || 'owner') === 'owner');
 }
 
+/**
+ * Сделки основного счёта записаны с пометкой 'master'. Какой это счёт, запоминаем и не меняем, пока он подключён.
+ * Раньше 'master' означал «первый включённый»: пауза тестового счёта передавала его сделки другому счёту,
+ * и бот мог отправить по ним ордера на реальные деньги.
+ */
+const MASTER_ACCOUNT_SETTING = 'master_account_id';
+let pinnedMasterAccountId: string | null | undefined;
+
 function resolveExchangeAccountRecord(
   accOrId: ExchangeAccountRecord | string | undefined
 ): ExchangeAccountRecord | undefined {
@@ -3018,6 +3026,20 @@ function resolveExchangeAccountRecord(
   if (typeof accOrId !== 'string') return accOrId;
   if (accOrId === 'master') {
     const ownerPool = exchangeAccountsStore.filter((a) => (a.user_id || 'owner') === 'owner');
+    if (pinnedMasterAccountId === undefined) pinnedMasterAccountId = sqliteDb.getSetting(MASTER_ACCOUNT_SETTING);
+    const pinned = ownerPool.find((a) => a.id === pinnedMasterAccountId);
+    if (pinned) return pinned;
+    const picked = pickMasterAccount(ownerPool);
+    if (picked) {
+      pinnedMasterAccountId = picked.id;
+      sqliteDb.setSetting(MASTER_ACCOUNT_SETTING, picked.id);
+    }
+    return picked;
+  }
+  return exchangeAccountsStore.find((a) => a.id === accOrId);
+}
+
+function pickMasterAccount(ownerPool: ExchangeAccountRecord[]): ExchangeAccountRecord | undefined {
     const activeOwner = ownerPool.filter((a) => a.enabled);
     return (
       activeOwner.find((a) => a.is_owner) ||
@@ -3025,8 +3047,6 @@ function resolveExchangeAccountRecord(
       ownerPool.find((a) => a.is_owner) ||
       ownerPool[0]
     );
-  }
-  return exchangeAccountsStore.find((a) => a.id === accOrId);
 }
 
 function getTargetAccountIdForRecord(acc: ExchangeAccountRecord): string {
@@ -6838,6 +6858,61 @@ async function runScalpBotCycle(waitForActive = false) {
   }
 }
 
+/** Закрывает ногу хеджа, оставшуюся без пары из-за отказа биржи по второй ноге. До трёх попыток. */
+async function closeUnpairedHedgeLeg(
+  acc: ExchangeAccountRecord,
+  trade: FreqtradeTrade,
+  reason: string
+): Promise<boolean> {
+  const done = await withPositionLock(
+    getPosLockKey(trade.account_id || 'master', trade.pair, trade.is_short),
+    async () => {
+      for (let attempt = 0; attempt < 3 && trade.is_open; attempt++) {
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 1500));
+        const order = await dispatchOrderToExchangeAccount(acc, {
+          pair: trade.pair,
+          action: 'CLOSE',
+          isShort: trade.is_short,
+          quantity: trade.amount,
+          referencePrice: trade.current_rate || trade.open_rate,
+          leverage: trade.leverage || 25,
+        });
+        if (!order?.success) continue;
+        const closeTs = order.exchange_time > 0 ? order.exchange_time : Date.now();
+        trade.is_open = false;
+        trade.close_rate = order.price > 0 ? roundPrice(order.price) : trade.current_rate;
+        trade.current_rate = trade.close_rate;
+        trade.close_timestamp = closeTs;
+        trade.close_date = new Date(closeTs).toISOString().replace('T', ' ').slice(0, 19);
+        if (order.open_fee_usdt && order.open_fee_usdt > 0) trade.fee_open = Number(order.open_fee_usdt.toFixed(4));
+        if (order.commission_usdt && order.commission_usdt > 0) trade.fee_close = Number(order.commission_usdt.toFixed(4));
+        if (typeof order.realized_pnl_usdt === 'number') {
+          trade.exchange_realized_pnl = Number(
+            (order.realized_pnl_usdt - (trade.fee_open || 0) - (trade.fee_close || 0)).toFixed(4)
+          );
+        }
+        trade.exit_reason = 'hedge_second_leg_failed';
+        trade.trade_state = 'CLOSED';
+        trade.planned_dca_levels = [];
+        recalculateTradeMetrics(trade, false);
+        sqliteDb.upsertTrade(trade);
+        return true;
+      }
+      return !trade.is_open;
+    }
+  );
+  appendLog(
+    'freqtrade.bot.hedge',
+    done ? 'WARNING' : 'ERROR',
+    done
+      ? `⚠️ [${trade.pair}] (${acc.name}) Вторая нога не открылась: ${reason}. Первая #${trade.trade_id} закрыта, чтобы не оставлять её без пары.`
+      : `❌ [${trade.pair}] (${acc.name}) Вторая нога не открылась: ${reason}. Закрыть первую #${trade.trade_id} биржа не дала — проверьте позицию вручную.`,
+    { userId: acc.user_id || 'owner' }
+  );
+  if (done) broadcastTradeLifecycleEvent('trade:closed', trade);
+  return done;
+}
+
 async function openHedgeCampaign(
   pair: string,
   entryPrice: number,
@@ -6938,7 +7013,8 @@ async function openHedgeCampaign(
   );
 
   // 2. Open LONG and SHORT in parallel with 2:1 asymmetric stake sizing
-  const [longTrade, shortTrade] = await Promise.all([
+  const openedFrom = Date.now();
+  const [longRes, shortRes] = await Promise.allSettled([
     createScalpBotPosition(
       cleanPair,
       'long',
@@ -6982,6 +7058,25 @@ async function openHedgeCampaign(
       }
     ),
   ]);
+
+  if (longRes.status === 'rejected' || shortRes.status === 'rejected') {
+    const failed = longRes.status === 'rejected' ? longRes : (shortRes as PromiseRejectedResult);
+    const opened =
+      longRes.status === 'fulfilled' ? longRes.value : shortRes.status === 'fulfilled' ? shortRes.value : null;
+    const reason = failed.reason?.message || 'Ошибка биржи';
+    // Пара без второй ноги — незащищённая позиция: закрываем ту, что успела открыться сейчас
+    if (opened && opened.is_open && opened.open_timestamp >= openedFrom) {
+      const closed = await closeUnpairedHedgeLeg(targetAcc, opened, reason);
+      throw new Error(
+        closed
+          ? `вторая нога не открылась (${reason}), первая #${opened.trade_id} закрыта`
+          : `вторая нога не открылась (${reason}), первую #${opened.trade_id} биржа закрыть не дала — проверьте позицию`
+      );
+    }
+    throw new Error(reason);
+  }
+  const longTrade = longRes.value;
+  const shortTrade = shortRes.value;
 
   return { longTrade, shortTrade };
 }
@@ -9886,14 +9981,19 @@ async function startServer() {
 
     // Защита от дублирования строго в рамках аккаунтов текущего пользователя
     const userOwnedAccs = getAccountsForUser(auth);
+    // Новый ключ другой сети (тест → реальный) — это другой счёт, даже если название то же: иначе открытые
+    // тестовые сделки достались бы реальному счёту
+    const isOtherNetwork = (a: ExchangeAccountRecord) =>
+      sanitizeCredentialString(a.api_key_raw) !== cleanKeyInput && Boolean(a.is_testnet) !== resolvedIsTestnet;
     const existingAcc =
       (existingByRawKey && (existingByRawKey.user_id || 'owner') === auth.userId
         ? existingByRawKey
         : undefined) ||
       userOwnedAccs.find(
         (a) =>
-          (client_access_code && a.client_access_code.toUpperCase() === generatedCode) ||
-          (a.name.toLowerCase() === cleanName.toLowerCase() && a.exchange === cleanExchange)
+          !isOtherNetwork(a) &&
+          ((client_access_code && a.client_access_code.toUpperCase() === generatedCode) ||
+            (a.name.toLowerCase() === cleanName.toLowerCase() && a.exchange === cleanExchange))
       );
 
     const effectiveIsOwner = auth.role === 'owner';

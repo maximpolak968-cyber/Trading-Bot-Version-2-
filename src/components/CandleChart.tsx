@@ -270,6 +270,7 @@ const EXIT_REASON_RU: Record<string, string> = {
   exchange_tp_closed_sync: 'закрыта на бирже (TP)',
   roi_target_tp: 'цель по прибыли',
   hedge_insurance_profit_harvest: 'фиксация прибыли страховки',
+  hedge_second_leg_failed: 'вторая нога не открылась',
   hedge_flat_corridor_exit: 'выход из боковика',
   hedge_breakeven_profit: 'выход в безубыток',
   trailed_breakeven_stop_profit: 'трейлинг-стоп в плюсе',
