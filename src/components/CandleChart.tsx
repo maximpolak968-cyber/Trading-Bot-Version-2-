@@ -112,6 +112,8 @@ export interface PaperChartMark {
   /** Итог в % от номинала первой ноги */
   retPct?: number;
   selected?: boolean;
+  /** Реальная сделка: её линии и историю уже рисует обычный слой сделок */
+  live?: boolean;
 }
 const EMPTY_PAPER_MARKS: PaperChartMark[] = [];
 
@@ -272,6 +274,9 @@ const EXIT_REASON_RU: Record<string, string> = {
   hedge_breakeven_profit: 'выход в безубыток',
   trailed_breakeven_stop_profit: 'трейлинг-стоп в плюсе',
   whipsaw_rehedge_stop: 'стоп повторного лока',
+  scalp_trailing: 'скальп: трейлинг',
+  scalp_shock: 'скальп: защита от новостной свечи',
+  scalp_time_exit: 'скальп: выход по времени',
   manual: 'вручную',
   force_exit: 'принудительно',
 };
@@ -1647,6 +1652,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
       const amber = '#f59e0b';
       for (const m of pmHere) {
         if (!m.open && (m.exitTs || 0) < firstTs) continue;
+        if (m.live && !m.open && !m.selected) continue;
         const legs = [...m.legs].sort((a, b) => a.ts - b.ts);
         const ex = timestampToX(legs[0].ts);
         const ey = priceToY(legs[0].entry);
@@ -1680,7 +1686,7 @@ export const CandleChart: React.FC<CandleChartProps> = ({
           ctx.fillRect(xx - tw / 2, ty - 7, tw, 14);
           ctx.fillStyle = col;
           ctx.fillText(txt, xx, ty);
-        } else if (m.open) {
+        } else if (m.open && !m.live) {
           const units = legs.reduce((s, l) => s + l.size, 0);
           const avg = legs.reduce((s, l) => s + l.size * l.entry, 0) / Math.max(1e-12, units);
           const drawLine = (price: number, color: string, label: string, dash: number[]) => {

@@ -196,7 +196,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
 
   // Бумажный скальпинг выбранного аккаунта: панель слева и метки на графике текущей монеты.
   // Клик по позиции в панели открывает её монету и переводит график к моменту входа.
-  const { data: paperData, error: paperError } = usePaperScalpData(authToken, paperAccountId);
+  const { data: paperData, error: paperError, reload: reloadPaper } = usePaperScalpData(authToken, paperAccountId);
   const [paperSelectedId, setPaperSelectedId] = useState<number | null>(null);
   const [paperFocus, setPaperFocus] = useState<{ ts: number; nonce: number; pair: string } | null>(null);
   const pickPaperPosition = (p: PaperPos) => {
@@ -221,6 +221,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
         exitPrice: p.exit_price,
         retPct: (p.ret || 0) * 100,
         selected: p.id === paperSelectedId,
+        live: Boolean(p.live),
       }));
   }, [paperData, selectedPair, paperSelectedId]);
   const [pairFilter, setPairFilter] = useState('');
@@ -799,7 +800,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                 <div className="px-2.5 py-2 bg-[#111921] border-b border-[#243242] flex items-center justify-between gap-2 text-[11px]">
                   <div className="flex items-center gap-1.5 text-[#10b981] font-semibold">
                     <Zap className="w-3.5 h-3.5 shrink-0" />
-                    <span>Авто-Скальпинг 1H (отбой от уровней 4H + импульс RSI/BB)</span>
+                    <span>Скальпинг 1H: откат по тренду, выход трейлингом</span>
                   </div>
                   <span className="font-mono text-[#7dd3fc] text-[10.5px]">
                     Активно: {scalpTrades.length}
@@ -822,7 +823,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                       {scalpTrades.length === 0 ? (
                         <tr>
                           <td colSpan={6} className="py-8 px-4 text-center text-[#8b949e]">
-                            Сейчас нет открытых скальп-позиций. Когда авто-сканер находит монету с 1H скальп-сигналом у 4H уровня, сделка автоматически добавляется сюда.
+                            Сейчас нет открытых скальп-сделок. Бот проверяет сигналы раз в час, новая сделка появится здесь сама.
                           </td>
                         </tr>
                       ) : (
@@ -1251,7 +1252,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                     { id: 'daily', icon: FolderClock, title: 'Прибыль по дням' },
                     { id: 'pairlist', icon: AlignLeft, title: 'Белый и чёрный список' },
                     { id: 'locks', icon: Lock, title: 'Блокировки пар' },
-                    { id: 'paper', icon: FlaskConical, title: 'Бумажный скальпинг 1H (проверка без ордеров)' },
+                    { id: 'paper', icon: FlaskConical, title: 'Скальпинг 1H: реальные сделки и бумажная проверка' },
                   ].map((tab) => {
                     const Icon = tab.icon;
                     const active = leftTab === tab.id;
@@ -1520,7 +1521,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                   )}
 
                   {leftTab === 'paper' && (
-                    <PaperScalpPanel data={paperData} error={paperError} selectedId={paperSelectedId} onPick={pickPaperPosition} />
+                    <PaperScalpPanel data={paperData} error={paperError} selectedId={paperSelectedId} onPick={pickPaperPosition} authToken={authToken} onReload={reloadPaper} />
                   )}
 
                   {leftTab === 'locks' && (

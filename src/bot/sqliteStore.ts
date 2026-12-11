@@ -298,6 +298,12 @@ export class SqliteBotDatabase {
       );
 
       -- Бумажный скальпинг 1H: позиции считаются без ордеров на бирже (проверка стратегии на живых данных)
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS paper_scalp (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         pair TEXT NOT NULL,
@@ -918,6 +924,22 @@ export class SqliteBotDatabase {
     const id = Number(r.lastInsertRowid || 0);
     if (id) this.db.prepare(`UPDATE paper_scalp SET data = ? WHERE id = ?`).run(JSON.stringify({ ...pos, id }), id);
     return id;
+  }
+
+  public getPaperScalp(id: number): any | null {
+    const r = this.db.prepare(`SELECT id, account_id, data FROM paper_scalp WHERE id = ?`).get(id) as any;
+    return r ? { ...JSON.parse(r.data), id: Number(r.id), account_id: r.account_id ?? null } : null;
+  }
+
+  public getSetting(key: string): string | null {
+    const r = this.db.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(key) as any;
+    return r ? String(r.value) : null;
+  }
+
+  public setSetting(key: string, value: string): void {
+    this.db
+      .prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+      .run(key, value, Date.now());
   }
 
   public listPaperScalp(status?: 'open' | 'closed', limit = 500): any[] {
