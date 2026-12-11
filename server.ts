@@ -2903,6 +2903,7 @@ async function initializeBotTrades() {
 
   tradesStore = cleanTrades;
   removeClosedSyncDuplicateRecords();
+  restoreLevelsShiftedByFrozenPrice();
   // Сценарий 4 отключён: стопов повторного лока (Re-Hedge / Whipsaw) у позиций быть не должно — снимаем при загрузке
   if (!HEDGE_REHEDGE_SCENARIO_ENABLED) {
     for (const t of tradesStore) {
@@ -3160,6 +3161,29 @@ async function dispatchOrderToExchangeAccount(
 }
 
 const dismissedExchangeSyncKeys = new Set<string>();
+
+/**
+ * Разовая правка: XRP #272. Бот видел застывшую цену Binance, решил, что цель 0.7360209 пробита, сдвинул её и поставил
+ * «стоп в плюсе» ниже рынка. Цена там не была — возвращаем исходную цель и убираем ложный стоп, иначе пара закрылась бы
+ * раньше времени с копеечным итогом.
+ */
+function restoreLevelsShiftedByFrozenPrice(): void {
+  const MIGRATION = 'restore_xrp_272_levels_frozen_price';
+  if (sqliteDb.isMigrationApplied(MIGRATION)) return;
+  const t = tradesStore.find((x) => x.trade_id === 272);
+  let note = 'сделка уже закрыта или изменена';
+  if (t && t.is_open && t.pair === 'XRP/USDT:USDT' && t.is_short && Math.abs(t.stop_loss_abs - 0.73896498) < 1e-6) {
+    t.take_profit_abs = 0.7360209;
+    t.stop_loss_abs = 0;
+    t.initial_stop_loss_abs = 0;
+    t.tp_reason = 'Целевой уровень TP кампании';
+    recalculateTradeMetrics(t, false);
+    sqliteDb.upsertTrade(t);
+    note = 'цель 0.7360209 возвращена, ложный стоп снят';
+  }
+  sqliteDb.markMigrationApplied(MIGRATION, note);
+  console.info(`[levels-fix] XRP #272: ${note}`);
+}
 
 /**
  * Закрытые дубли ног хеджа: синхронизация с биржей заводила копию позиции (EXCHANGE_SYNC_LIVE, без кампании), пока бот

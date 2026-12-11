@@ -110,10 +110,24 @@ let bybitPublicWsReady = false;
 let bybitPingTimer: ReturnType<typeof setInterval> | null = null;
 let bybitReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-let binancePublicWs: WebSocket | null = null;
-let binancePublicWsReady = false;
-let binancePingTimer: ReturnType<typeof setInterval> | null = null;
-let binanceReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+// Binance развёл потоки фьючерсов по адресам: /public — заявки стакана (bookTicker), /market — Mark Price, тикеры и свечи.
+// Подписка на чужой поток молча ничего не присылает, поэтому держим два соединения.
+type BinanceWsKind = 'public' | 'market';
+interface BinanceWsConn {
+  ws: WebSocket | null;
+  ready: boolean;
+  pingTimer: ReturnType<typeof setInterval> | null;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+}
+const binanceWsConns: Record<BinanceWsKind, BinanceWsConn> = {
+  public: { ws: null, ready: false, pingTimer: null, reconnectTimer: null },
+  market: { ws: null, ready: false, pingTimer: null, reconnectTimer: null },
+};
+const binanceStreamKind = (stream: string): BinanceWsKind => (stream.endsWith('@bookTicker') ? 'public' : 'market');
+const pendingBinanceStreams = new Set<string>();
+let binanceSubscribeTimer: ReturnType<typeof setTimeout> | null = null;
+/** Mark Price старше этого срока не считается живой */
+const LIVE_MARK_MAX_AGE_MS = 5_000;
 
 let publicStreamsStarted = false;
 let totalWsTickerEvents = 0;
@@ -318,6 +332,28 @@ export function onWsExchangePositionClosed(cb: PositionClosedCallback): void {
   positionClosedListeners.push(cb);
 }
 
+/**
+ * Mark Price позиции. Главный источник — сама биржа аккаунта: её цена или цена, восстановленная из её же PnL.
+ * Публичный поток — это основная сеть, поэтому он годится только для реального счёта и только свежий.
+ */
+export function resolvePositionMarkPrice(p: {
+  exchangeMark?: unknown;
+  unrealizedPnl?: unknown;
+  entryPrice: number;
+  size: number;
+  isShort: boolean;
+  tick?: LiveWsTicker;
+}): number {
+  const mark = Number(p.exchangeMark || 0);
+  if (mark > 0) return mark;
+  if (p.unrealizedPnl !== undefined && p.unrealizedPnl !== null && String(p.unrealizedPnl).trim() !== '' && p.size > 0) {
+    const derived = p.entryPrice + ((p.isShort ? -1 : 1) * Number(p.unrealizedPnl)) / p.size;
+    if (derived > 0) return Number(derived.toPrecision(8));
+  }
+  if (p.tick && p.tick.markPrice > 0 && Date.now() - p.tick.updatedAt < 60_000) return p.tick.markPrice;
+  return p.entryPrice;
+}
+
 export function getLiveWsTicker(
   pairOrSymbol: string,
   preferredExchange?: string
@@ -349,7 +385,8 @@ export function getFuturesExecutionPrice(
   updatedAt: number;
 } | undefined {
   const tick = getLiveWsTicker(pairOrSymbol, preferredExchange);
-  if (!tick) return undefined;
+  // Застывшая котировка (поток оборвался) хуже, чем её отсутствие: по ней бот принял бы решение на старой цене
+  if (!tick || Date.now() - tick.updatedAt > 60_000) return undefined;
   const markPrice = tick.markPrice > 0 ? tick.markPrice : tick.price;
   const lastPrice = tick.price > 0 ? tick.price : markPrice;
   const bestBid = tick.bestBid && tick.bestBid > 0 ? tick.bestBid : lastPrice;
@@ -377,7 +414,8 @@ export function getWebSocketEngineStatus() {
   return {
     public_streams_started: publicStreamsStarted,
     bybit_public_ws_connected: bybitPublicWsReady,
-    binance_public_ws_connected: binancePublicWsReady,
+    binance_public_ws_connected: binanceWsConns.public.ready,
+    binance_market_ws_connected: binanceWsConns.market.ready,
     tracked_tickers_count: wsTickersBySymbol.size,
     exchange_tickers_count: wsTickersByExchangeAndSymbol.size,
     subscribed_bybit_klines: subscribedBybitKlines.size,
@@ -667,7 +705,7 @@ function connectBybitPublicWs(): void {
           const bid = Array.isArray(d.b) && d.b[0] ? Number(d.b[0][0]) : prev?.bestBid || 0;
           const ask = Array.isArray(d.a) && d.a[0] ? Number(d.a[0][0]) : prev?.bestAsk || 0;
           if (!(bid > 0) && !(ask > 0)) return;
-          if (prev && prev.markPrice > 0) {
+          if (prev && prev.markPrice > 0 && Date.now() - prev.updatedAt < LIVE_MARK_MAX_AGE_MS) {
             prev.bestBid = bid > 0 ? bid : prev.bestBid;
             prev.bestAsk = ask > 0 ? ask : prev.bestAsk;
             return;
@@ -676,8 +714,9 @@ function connectBybitPublicWs(): void {
           emitTickerUpdate({
             pair: cleanSymbolToPair(sym),
             symbol: sym,
-            price: prev?.price || mid,
-            markPrice: prev?.markPrice || mid,
+            // Mark Price давно не приходила — берём середину стакана, а не старую цену
+            price: mid,
+            markPrice: mid,
             bestBid: bid > 0 ? bid : prev?.bestBid,
             bestAsk: ask > 0 ? ask : prev?.bestAsk,
             indexPrice: prev?.indexPrice,
@@ -743,55 +782,66 @@ function connectBybitPublicWs(): void {
   }
 }
 
-function connectBinancePublicWs(): void {
-  if (typeof WebSocket === 'undefined') return;
-  if (binancePublicWs) {
+function sendBinanceSubscribe(kind: BinanceWsKind, streams: string[]): void {
+  const conn = binanceWsConns[kind];
+  if (!conn.ws || !conn.ready) return; // при подключении подпишемся на весь список
+  for (let i = 0; i < streams.length; i += 100) {
     try {
-      binancePublicWs.close();
+      conn.ws.send(JSON.stringify({ method: 'SUBSCRIBE', params: streams.slice(i, i + 100), id: Date.now() + i }));
     } catch {
       // ignore
     }
-    binancePublicWs = null;
   }
-  binancePublicWsReady = false;
+}
+
+/** Копит новые подписки и отправляет пачкой: Binance рвёт соединение, если слать больше 10 сообщений в секунду */
+function queueBinanceStreams(streams: string[]): void {
+  for (const st of streams) {
+    if (subscribedBinanceStreams.has(st)) continue;
+    subscribedBinanceStreams.add(st);
+    pendingBinanceStreams.add(st);
+  }
+  if (pendingBinanceStreams.size === 0 || binanceSubscribeTimer) return;
+  binanceSubscribeTimer = setTimeout(() => {
+    binanceSubscribeTimer = null;
+    const list = Array.from(pendingBinanceStreams);
+    pendingBinanceStreams.clear();
+    for (const kind of ['public', 'market'] as const) sendBinanceSubscribe(kind, list.filter((st) => binanceStreamKind(st) === kind));
+  }, 300);
+}
+
+const binanceQuoteStreams = (sym: string): string[] => {
+  const s = sym.toLowerCase();
+  return [`${s}@bookTicker`, `${s}@markPrice@1s`, `${s}@ticker`];
+};
+
+function connectBinanceWs(kind: BinanceWsKind): void {
+  if (typeof WebSocket === 'undefined') return;
+  const conn = binanceWsConns[kind];
+  if (conn.ws) {
+    const old = conn.ws;
+    conn.ws = null;
+    try {
+      old.close();
+    } catch {
+      // ignore
+    }
+  }
+  conn.ready = false;
 
   try {
-    // Binance USD-M Futures WebSocket (wss://fstream.binance.com/ws):
-    // !markPrice@arr@1s + !ticker@arr + bookTicker + futures klines — 1:1 с фьючерсным терминалом биржи
-    const ws = new WebSocket('wss://fstream.binance.com/ws');
-    binancePublicWs = ws;
+    const ws = new WebSocket(`wss://fstream.binance.com/${kind}/ws`);
+    conn.ws = ws;
 
     ws.onopen = () => {
-      binancePublicWsReady = true;
-      for (const sym of DEFAULT_CORE_SYMBOLS.slice(0, 15)) {
-        subscribedBinanceStreams.add(`${sym.toLowerCase()}@bookTicker`);
-      }
-      const params = [
-        '!markPrice@arr@1s',
-        '!ticker@arr',
-        ...Array.from(subscribedBinanceStreams),
-      ];
-      for (let i = 0; i < params.length; i += 40) {
-        const chunk = params.slice(i, i + 40);
-        try {
-          ws.send(
-            JSON.stringify({
-              method: 'SUBSCRIBE',
-              params: chunk,
-              id: Date.now() + i,
-            })
-          );
-        } catch {
-          // ignore
-        }
-      }
-
-      if (binancePingTimer) clearInterval(binancePingTimer);
-      binancePingTimer = setInterval(() => {
-        if (binancePublicWs && binancePublicWsReady && binancePublicWs.readyState === 1) {
+      if (conn.ws !== ws) return;
+      conn.ready = true;
+      sendBinanceSubscribe(kind, Array.from(subscribedBinanceStreams).filter((st) => binanceStreamKind(st) === kind));
+      if (conn.pingTimer) clearInterval(conn.pingTimer);
+      conn.pingTimer = setInterval(() => {
+        if (conn.ws && conn.ready && conn.ws.readyState === 1) {
           try {
-            // Binance fstream accepts standard empty control or stays alive via traffic
-            binancePublicWs.send(JSON.stringify({ method: 'LIST_SUBSCRIPTIONS', id: Date.now() }));
+            conn.ws.send(JSON.stringify({ method: 'LIST_SUBSCRIPTIONS', id: Date.now() }));
           } catch {
             // ignore
           }
@@ -804,10 +854,10 @@ function connectBinancePublicWs(): void {
         const msg = JSON.parse(String(event.data));
         if (!msg) return;
 
-        // 1. Array events: !markPrice@arr@1s or !ticker@arr
-        if (Array.isArray(msg)) {
+        // 1. Mark Price и суточный тикер
+        if (Array.isArray(msg) || msg.e === 'markPriceUpdate' || msg.e === '24hrTicker') {
           const now = Date.now();
-          for (const item of msg) {
+          for (const item of Array.isArray(msg) ? msg : [msg]) {
             const ev = item?.e;
             const sym = String(item?.s || '').toUpperCase();
             if (!isSupportedFuturesSymbol(sym)) continue;
@@ -852,7 +902,7 @@ function connectBinancePublicWs(): void {
                 pair: cleanSymbolToPair(sym),
                 symbol: sym,
                 price: close,
-                markPrice: prev?.markPrice || close,
+                markPrice: prev && now - prev.updatedAt < LIVE_MARK_MAX_AGE_MS ? prev.markPrice : close,
                 bestBid: prev?.bestBid,
                 bestAsk: prev?.bestAsk,
                 indexPrice: prev?.indexPrice,
@@ -877,7 +927,7 @@ function connectBinancePublicWs(): void {
           const bestAsk = Number(msg.a || 0);
           if (!(bestBid > 0) && !(bestAsk > 0)) return;
           const prev = wsTickersByExchangeAndSymbol.get(`binance:${sym}`);
-          if (prev && prev.markPrice > 0) {
+          if (prev && prev.markPrice > 0 && Date.now() - prev.updatedAt < LIVE_MARK_MAX_AGE_MS) {
             prev.bestBid = bestBid > 0 ? bestBid : prev.bestBid;
             prev.bestAsk = bestAsk > 0 ? bestAsk : prev.bestAsk;
             return;
@@ -886,8 +936,9 @@ function connectBinancePublicWs(): void {
           emitTickerUpdate({
             pair: cleanSymbolToPair(sym),
             symbol: sym,
-            price: prev?.price || mid,
-            markPrice: prev?.markPrice || mid,
+            // Mark Price давно не приходила — берём середину стакана, а не старую цену
+            price: mid,
+            markPrice: mid,
             bestBid: bestBid > 0 ? bestBid : prev?.bestBid,
             bestAsk: bestAsk > 0 ? bestAsk : prev?.bestAsk,
             indexPrice: prev?.indexPrice,
@@ -936,21 +987,22 @@ function connectBinancePublicWs(): void {
     };
 
     ws.onclose = () => {
-      binancePublicWsReady = false;
-      if (binancePingTimer) {
-        clearInterval(binancePingTimer);
-        binancePingTimer = null;
+      if (conn.ws !== ws) return; // закрыто старое соединение, новое уже работает
+      conn.ready = false;
+      if (conn.pingTimer) {
+        clearInterval(conn.pingTimer);
+        conn.pingTimer = null;
       }
-      if (binanceReconnectTimer) clearTimeout(binanceReconnectTimer);
-      binanceReconnectTimer = setTimeout(() => connectBinancePublicWs(), 2000);
+      if (conn.reconnectTimer) clearTimeout(conn.reconnectTimer);
+      conn.reconnectTimer = setTimeout(() => connectBinanceWs(kind), 2000);
     };
 
     ws.onerror = () => {
       // handled by onclose
     };
   } catch {
-    if (binanceReconnectTimer) clearTimeout(binanceReconnectTimer);
-    binanceReconnectTimer = setTimeout(() => connectBinancePublicWs(), 4000);
+    if (conn.reconnectTimer) clearTimeout(conn.reconnectTimer);
+    conn.reconnectTimer = setTimeout(() => connectBinanceWs(kind), 4000);
   }
 }
 
@@ -958,7 +1010,11 @@ export function startPublicMarketWebSockets(): void {
   if (publicStreamsStarted) return;
   publicStreamsStarted = true;
   connectBybitPublicWs();
-  connectBinancePublicWs();
+  for (const sym of DEFAULT_CORE_SYMBOLS.slice(0, 15)) {
+    for (const st of binanceQuoteStreams(sym)) subscribedBinanceStreams.add(st);
+  }
+  connectBinanceWs('public');
+  connectBinanceWs('market');
 }
 
 /**
@@ -1000,31 +1056,8 @@ export function subscribePairKlineStream(pair: string, interval = '1h'): void {
     }
   }
 
-  // 2. Binance Futures bookTicker & kline subscription
-  const bnKlineTopic = `${sym.toLowerCase()}@kline_${interval}`;
-  const bnBookTopic = `${sym.toLowerCase()}@bookTicker`;
-  const newBinanceTopics: string[] = [];
-  if (!subscribedBinanceStreams.has(bnKlineTopic)) {
-    subscribedBinanceStreams.add(bnKlineTopic);
-    newBinanceTopics.push(bnKlineTopic);
-  }
-  if (!subscribedBinanceStreams.has(bnBookTopic)) {
-    subscribedBinanceStreams.add(bnBookTopic);
-    newBinanceTopics.push(bnBookTopic);
-  }
-  if (newBinanceTopics.length > 0 && binancePublicWs && binancePublicWsReady) {
-    try {
-      binancePublicWs.send(
-        JSON.stringify({
-          method: 'SUBSCRIBE',
-          params: newBinanceTopics,
-          id: Date.now(),
-        })
-      );
-    } catch {
-      // ignore
-    }
-  }
+  // 2. Binance Futures: стакан, Mark Price, тикер и свечи
+  queueBinanceStreams([...binanceQuoteStreams(sym), `${sym.toLowerCase()}@kline_${interval}`]);
 }
 
 // ============================================================================
@@ -1702,7 +1735,13 @@ export async function ensureBinancePrivateUserStream(
                   });
                 }
               } else if (entryPrice > 0) {
-                const markPrice = liveTick?.markPrice || prevPos?.mark_price || entryPrice;
+                const markPrice = resolvePositionMarkPrice({
+                  unrealizedPnl: rawP.up,
+                  entryPrice,
+                  size,
+                  isShort,
+                  tick: state.isTestnet ? undefined : liveTick,
+                });
                 const lev = prevPos?.leverage || 25;
                 const prevSizeChanged = !prevPos || Math.abs(prevPos.size - size) > 1e-6;
                 const rawIw = Number(rawP.iw || 0);
@@ -2137,7 +2176,14 @@ export function ensureBybitPrivateUserStream(
                 });
               }
             } else if (entryPrice > 0) {
-              const markPrice = Number(rawP.markPrice || liveTick?.markPrice || entryPrice);
+              const markPrice = resolvePositionMarkPrice({
+                exchangeMark: rawP.markPrice,
+                unrealizedPnl: rawP.unrealisedPnl,
+                entryPrice,
+                size,
+                isShort,
+                tick: state.isTestnet ? undefined : liveTick,
+              });
               const lev = Math.max(1, Math.round(Number(rawP.leverage || prevPos?.leverage || 25)));
               const rawIm = Number(rawP.positionIM || rawP.positionBalance || 0);
               const prevSizeChanged = !prevPos || Math.abs(prevPos.size - size) > 1e-6;

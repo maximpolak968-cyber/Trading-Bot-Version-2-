@@ -16,6 +16,7 @@ import {
   cleanSymbolToPair,
   setBybitWsTimeOffset,
   sanitizePositionMarginUsdt,
+  resolvePositionMarkPrice,
   sanitizeWalletUsedMarginUsdt,
 } from './exchangeWebSocket.ts';
 
@@ -2673,17 +2674,17 @@ export async function testExchangeConnection(
                 p.entryPrice || p.breakEvenPrice || 0
               );
               if (!(entryPrice > 0)) continue;
-              const restMark = Number(p.markPrice || 0);
-              const markPrice = Number(
-                restMark > 0
-                  ? restMark
-                  : (liveTick && liveTick.markPrice > 0 ? liveTick.markPrice : 0) ||
-                    liveTick?.price ||
-                    entryPrice
-              );
               const lev = Math.max(1, Math.round(Number(p.leverage || 25)));
               const posSide = String(p.positionSide || '').toUpperCase();
               const isShort = posSide === 'SHORT' || rawAmt < 0;
+              const markPrice = resolvePositionMarkPrice({
+                exchangeMark: p.markPrice,
+                unrealizedPnl: p.unrealizedProfit ?? p.unRealizedProfit,
+                entryPrice,
+                size,
+                isShort,
+                tick: liveTick,
+              });
               const initMargin = Number(
                 p.initialMargin || p.positionInitialMargin || p.isolatedMargin || p.isolatedWallet || 0
               );
@@ -3772,7 +3773,7 @@ export async function fetchExchangeOpenPositions(
       if (!liveBybitWs.isTestnet) {
         for (const pos of liveBybitWs.positions) {
           const tick = getLiveWsTicker(pos.symbol, 'bybit');
-          if (tick && tick.markPrice > 0 && tick.updatedAt > pos.updated_time) {
+          if (tick && tick.markPrice > 0 && tick.updatedAt > pos.updated_time && Date.now() - tick.updatedAt < 60_000) {
             pos.mark_price = tick.markPrice;
             const diff = pos.is_short
               ? pos.entry_price - tick.markPrice
@@ -3990,7 +3991,7 @@ export async function fetchExchangeOpenPositions(
       if (!liveWsState.isTestnet) {
         for (const pos of liveWsState.positions) {
           const tick = getLiveWsTicker(pos.symbol, 'binance');
-          if (tick && tick.markPrice > 0 && tick.updatedAt > pos.updated_time) {
+          if (tick && tick.markPrice > 0 && tick.updatedAt > pos.updated_time && Date.now() - tick.updatedAt < 60_000) {
             pos.mark_price = tick.markPrice;
             const diff = pos.is_short
               ? pos.entry_price - tick.markPrice
@@ -4012,7 +4013,7 @@ export async function fetchExchangeOpenPositions(
       if (!cachedPos.is_testnet) {
         for (const pos of cachedPos.positions) {
           const tick = getLiveWsTicker(pos.symbol, 'binance');
-          if (tick && tick.markPrice > 0 && tick.updatedAt > pos.updated_time) {
+          if (tick && tick.markPrice > 0 && tick.updatedAt > pos.updated_time && Date.now() - tick.updatedAt < 60_000) {
             pos.mark_price = tick.markPrice;
             const diff = pos.is_short
               ? pos.entry_price - tick.markPrice
@@ -4100,14 +4101,17 @@ export async function fetchExchangeOpenPositions(
               p.entryPrice || p.breakEvenPrice || 0
             );
             if (!(entryPrice > 0)) continue;
-            const markPrice = Number(
-              (liveTick && liveTick.markPrice > 0 ? liveTick.markPrice : 0) ||
-                p.markPrice ||
-                entryPrice
-            );
             const lev = Math.max(1, Math.round(Number(p.leverage || 25)));
             const posSide = String(p.positionSide || '').toUpperCase();
             const isShort = posSide === 'SHORT' || rawAmt < 0;
+            const markPrice = resolvePositionMarkPrice({
+              exchangeMark: p.markPrice,
+              unrealizedPnl: p.unRealizedProfit ?? p.unrealizedProfit,
+              entryPrice,
+              size,
+              isShort,
+              tick: baseUrl.includes('testnet') ? undefined : liveTick,
+            });
             const initialMargin = Number(
               p.initialMargin || p.positionInitialMargin || p.isolatedMargin || p.isolatedWallet || 0
             );
