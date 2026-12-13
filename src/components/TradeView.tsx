@@ -296,7 +296,6 @@ export const TradeView: React.FC<TradeViewProps> = ({
       Number(t.close_timestamp) || (t.close_date ? Date.parse(t.close_date.replace(' ', 'T') + 'Z') || 0 : 0);
     return [...closedTrades].sort((a, b) => closeTs(b) - closeTs(a) || (b.trade_id || 0) - (a.trade_id || 0));
   }, [closedTrades]);
-  const closedScalpTrades = useMemo(() => closedTradesSorted.filter(isBotScalp).slice(0, 30), [closedTradesSorted]);
 
   const financialSummary = useMemo(() => {
     const sanitizeTradeStake = (t: FreqtradeTrade): number => {
@@ -817,14 +816,14 @@ export const TradeView: React.FC<TradeViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#242930] text-[#d1d5db]">
-                      {scalpTrades.length === 0 && closedScalpTrades.length === 0 ? (
+                      {scalpTrades.length === 0 ? (
                         <tr>
                           <td colSpan={6} className="py-8 px-4 text-center text-[#8b949e]">
-                            Сделок скальпинга пока не было. Бот проверяет сигналы раз в час, новая сделка появится здесь сама.
+                            Открытых сделок скальпинга нет. Бот проверяет сигналы раз в час, новая сделка появится здесь сама; закрытые — во вкладке «Закрытые».
                           </td>
                         </tr>
                       ) : (
-                        [...scalpTrades, ...closedScalpTrades].map((trade) => {
+                        scalpTrades.map((trade) => {
                           const isClosedRow = !trade.is_open;
                           const trailStop = Number(trade.stop_loss_abs || 0);
                           const isShort = trade.is_short;
