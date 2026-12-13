@@ -4619,7 +4619,8 @@ const LIVE_SCALP_STAKE_MIN_PCT = 0.05;
 const LIVE_SCALP_STAKE_MAX_PCT = 0.5;
 const LIVE_SCALP_MAX_ENTRY_DELAY_MS = 12 * 60_000;
 type LiveScalpSettings = { enabled: boolean; stake_pct: number };
-/** Настройки скальпа аккаунта. По умолчанию включён только на тестовых счетах; на реальных деньгах — лишь после включения в панели. */
+/** Настройки скальпа аккаунта. По умолчанию включён на любом счёте, и тестовом, и реальном (так решил владелец: ничего не
+ * переключать руками). Выключение в панели действует только для той сети, где его нажали. */
 function getLiveScalpSettings(acc: ExchangeAccountRecord): LiveScalpSettings {
   let saved: Partial<LiveScalpSettings> & { testnet?: boolean } = {};
   try {
@@ -4628,10 +4629,10 @@ function getLiveScalpSettings(acc: ExchangeAccountRecord): LiveScalpSettings {
     saved = {};
   }
   const pct = Number(saved.stake_pct);
-  // Включение относится к той сети, для которой его нажали: сменились ключи с тестовых на реальные — нужно включить заново
+  // Выбор в панели относится к той сети, где его сделали: после смены ключей с тестовых на реальные снова действует «включён»
   const sameNet = typeof saved.enabled === 'boolean' && saved.testnet === Boolean(acc.is_testnet);
   return {
-    enabled: sameNet ? Boolean(saved.enabled) : Boolean(acc.is_testnet),
+    enabled: sameNet ? Boolean(saved.enabled) : true,
     stake_pct:
       Number.isFinite(pct) && pct > 0
         ? Math.min(LIVE_SCALP_STAKE_MAX_PCT, Math.max(LIVE_SCALP_STAKE_MIN_PCT, pct))
