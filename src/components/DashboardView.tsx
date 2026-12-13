@@ -107,10 +107,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const closedProfitPct =
     startingBalance > 0 ? (closedProfitAbs / startingBalance) * 100 : 0;
 
-  const isScalpTrade = (t: FreqtradeTrade) =>
-    t.strategy !== 'GlobalHedgeStrategy' &&
-    !t.campaign_id &&
-    !String(t.enter_tag || '').toLowerCase().includes('hedge');
+  // скальпинг — только сделки скальп-движка бота (метка SCALP_1H)
+  const isScalpTrade = (t: FreqtradeTrade) => String(t.enter_tag || '').startsWith('SCALP_1H');
 
   const openScalpTrades = useMemo(() => openTrades.filter(isScalpTrade), [openTrades]);
   const openHedgeTrades = useMemo(

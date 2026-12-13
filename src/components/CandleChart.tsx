@@ -1963,7 +1963,8 @@ export const CandleChart: React.FC<CandleChartProps> = ({
             plotBottom,
             rightPriceAxisWidth,
             priceText: formatAxisPrice(activeTpPrice),
-            badgeText: `↕ TP${pairOpenTrades.length > 1 ? ` ${sideEng[0]}` : ''} ${Number(tpUsd) >= 0 ? '+' : ''}${tpUsd}$ (${Number(tpPct) >= 0 ? '+' : ''}${tpPct}%)`,
+            // у скальпа нет фиксированного тейка: с этой цены включается трейлинг
+            badgeText: `${String(t.enter_tag || '').startsWith('SCALP_1H') ? '⇢ трейлинг с' : '↕ TP'}${pairOpenTrades.length > 1 ? ` ${sideEng[0]}` : ''} ${Number(tpUsd) >= 0 ? '+' : ''}${tpUsd}$ (${Number(tpPct) >= 0 ? '+' : ''}${tpPct}%)`,
             lineColor: '#10b981',
             badgeBg: 'rgba(6, 46, 34, 0.95)',
             badgeBorder: '#10b981',
@@ -1998,7 +1999,9 @@ export const CandleChart: React.FC<CandleChartProps> = ({
             plotBottom,
             rightPriceAxisWidth,
             priceText: formatAxisPrice(t.stop_loss_abs),
-            badgeText: `🔒 СТОП В БУ / ПРОФИТ (${sideEng[0]})`,
+            badgeText: String(t.enter_tag || '').startsWith('SCALP_1H')
+              ? `🔒 ТРЕЙЛИНГ-СТОП СКАЛЬПА (${sideEng[0]})`
+              : `🔒 СТОП В БУ / ПРОФИТ (${sideEng[0]})`,
             lineColor: '#38bdf8',
             badgeBg: 'rgba(12, 74, 110, 0.94)',
             badgeBorder: '#38bdf8',
