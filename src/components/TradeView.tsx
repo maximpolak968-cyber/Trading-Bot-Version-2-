@@ -240,13 +240,9 @@ export const TradeView: React.FC<TradeViewProps> = ({
     Boolean(t.campaign_id) &&
     openTrades.some((s) => s.is_open && s.campaign_id === t.campaign_id && s.trade_id !== t.trade_id);
 
-  const scalpTrades = useMemo(
-    () =>
-      openTrades.filter(
-        (t) => !t.campaign_id && !String(t.enter_tag || '').toLowerCase().includes('hedge')
-      ),
-    [openTrades]
-  );
+  // Только сделки скальпинга бота (метка SCALP_1H). Старые позиции с биржи без пары сюда не попадают — они во «Открытых».
+  const isBotScalp = (t: FreqtradeTrade) => String(t.enter_tag || '').startsWith('SCALP_1H');
+  const scalpTrades = useMemo(() => openTrades.filter(isBotScalp), [openTrades]);
 
   // 3) "Усреднённые": active trades where the bot has executed 1+ DCA averaging steps (dca_count > 0)
   const averagedTrades = useMemo(
@@ -300,6 +296,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
       Number(t.close_timestamp) || (t.close_date ? Date.parse(t.close_date.replace(' ', 'T') + 'Z') || 0 : 0);
     return [...closedTrades].sort((a, b) => closeTs(b) - closeTs(a) || (b.trade_id || 0) - (a.trade_id || 0));
   }, [closedTrades]);
+  const closedScalpTrades = useMemo(() => closedTradesSorted.filter(isBotScalp).slice(0, 30), [closedTradesSorted]);
 
   const financialSummary = useMemo(() => {
     const sanitizeTradeStake = (t: FreqtradeTrade): number => {
@@ -820,14 +817,16 @@ export const TradeView: React.FC<TradeViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#242930] text-[#d1d5db]">
-                      {scalpTrades.length === 0 ? (
+                      {scalpTrades.length === 0 && closedScalpTrades.length === 0 ? (
                         <tr>
                           <td colSpan={6} className="py-8 px-4 text-center text-[#8b949e]">
-                            Сейчас нет открытых скальп-сделок. Бот проверяет сигналы раз в час, новая сделка появится здесь сама.
+                            Сделок скальпинга пока не было. Бот проверяет сигналы раз в час, новая сделка появится здесь сама.
                           </td>
                         </tr>
                       ) : (
-                        scalpTrades.map((trade) => {
+                        [...scalpTrades, ...closedScalpTrades].map((trade) => {
+                          const isClosedRow = !trade.is_open;
+                          const trailStop = Number(trade.stop_loss_abs || 0);
                           const isShort = trade.is_short;
                           const isSelected = trade.pair === selectedPair;
                           const netPnl = trade.net_profit ?? trade.profit_abs ?? 0;
@@ -885,9 +884,19 @@ export const TradeView: React.FC<TradeViewProps> = ({
                                 <div className="text-white font-semibold">
                                   {formatSmartNumber(trade.open_rate)}$
                                 </div>
-                                <div className="text-[9.5px] text-[#10b981]">
-                                  TP: {trade.take_profit_abs ? `${formatSmartNumber(trade.take_profit_abs)}$` : 'Авто'}
-                                </div>
+                                {isClosedRow ? (
+                                  <div className="text-[9.5px] text-[#9ca3af]">
+                                    выход {trade.close_rate ? `${formatSmartNumber(trade.close_rate)}$` : '—'} · {String(trade.close_date || '').slice(5, 16)}
+                                  </div>
+                                ) : trailStop > 0 ? (
+                                  <div className="text-[9.5px] text-[#fbbf24]" title="Трейлинг включён: при откате к этой цене сделка закроется">
+                                    стоп трейлинга {formatSmartNumber(trailStop)}$
+                                  </div>
+                                ) : (
+                                  <div className="text-[9.5px] text-[#10b981]" title="Фиксированного тейка нет: с этой цены включается трейлинг (отступ 0,5 ATR)">
+                                    трейлинг с {trade.take_profit_abs ? `${formatSmartNumber(trade.take_profit_abs)}$` : '—'}
+                                  </div>
+                                )}
                               </td>
 
                               <td className="py-1.5 px-1.5 whitespace-nowrap font-mono tabular-nums">
@@ -904,6 +913,9 @@ export const TradeView: React.FC<TradeViewProps> = ({
                               </td>
 
                               <td className="py-1.5 px-1.5 text-right whitespace-nowrap">
+                                {isClosedRow ? (
+                                  <span className="text-[9.5px] font-mono text-[#9ca3af]">закрыта</span>
+                                ) : (
                                 <div className="inline-flex items-center gap-1 font-mono">
                                   <button
                                     type="button"
@@ -922,6 +934,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                                     ×
                                   </button>
                                 </div>
+                                )}
                               </td>
                             </tr>
                           );
