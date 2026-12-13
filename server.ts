@@ -4605,8 +4605,9 @@ function paperScalpAccountOf(p: { account_id?: string | null }): string {
 // ============================================================================
 // РЕАЛЬНЫЙ СКАЛЬПИНГ 1H: те же сигналы и те же правила ведения, что у бумажного (src/bot/paperScalp.ts), но с ордерами
 // на бирже. Включается отдельно для каждого аккаунта. Позиция хранится в той же книге (paper_scalp) с пометкой live и
-// номером сделки; сама сделка — обычная запись в trades с меткой SCALP_1H. Хедж-логика такие сделки не трогает, а на
-// монете, где у аккаунта есть хедж, скальп не открывается (и наоборот): в хедж-режиме биржи ноги слились бы.
+// номером сделки; сама сделка — обычная запись в trades с меткой SCALP_1H. Хедж-логика такие сделки не трогает. Скальп
+// входит только в свободную сторону монеты (против одной оставшейся ноги — можно, в ту же сторону — нет: биржа слила бы
+// позиции); хедж на монете с открытым скальпом не открывается.
 // ============================================================================
 const LIVE_SCALP_TAG = 'SCALP_1H';
 /** Сделка реального скальпинга — её ведёт только код ниже */
@@ -4685,7 +4686,15 @@ async function openLiveScalp(acc: ExchangeAccountRecord, draft: PaperScalpPositi
   return withPositionLock(getPosLockKey(acc.id, draft.pair, false), () =>
     withPositionLock(getPosLockKey(acc.id, draft.pair, true), async () => {
       const accOpen = tradesStore.filter((t) => t.is_open && tradeMatchesAccount(t, acc, scopeId));
-      if (accOpen.some((t) => t.pair === draft.pair)) return null;
+      // По монете можно войти только в сторону, где у счёта ничего нет: в ту же сторону биржа слила бы позиции,
+      // а когда открыты обе стороны, свободной стороны нет. Против одной оставшейся ноги — можно.
+      const coinOpen = accOpen.filter((t) => t.pair === draft.pair);
+      if (coinOpen.some((t) => t.is_short === isShort)) return null;
+      if (coinOpen.length > 0) {
+        // лонг и шорт живут раздельно только в режиме хеджа; в One-Way ордер закрыл бы оставшуюся ногу
+        const hedgeMode = await ensureExchangeHedgeMode(creds, draft.pair).catch(() => ({ enabled: false, message: '' }));
+        if (!hedgeMode.enabled) return null;
+      }
       const { compoundedBalance: deposit } = getCompoundedAccountBalance(acc.id);
       if (!(deposit > 0) || !(price > 0)) return null;
       const usedMargin = accOpen.reduce((s, t) => s + (t.stake_amount || 0), 0);
@@ -4788,7 +4797,7 @@ async function openLiveScalp(acc: ExchangeAccountRecord, draft: PaperScalpPositi
       appendLog(
         'freqtrade.scalp',
         'INFO',
-        `⚡ [Скальпинг · ${acc.name}] ${draft.pair} открыт ${isShort ? 'SHORT' : 'LONG'} #${id} @ ${entry}, объём ${order.qty} (маржа ${realStake}$ ×${leverage}): ${draft.note || ''}. Трейлинг включится с ${roundPrice(pos.tp)}.`,
+        `⚡ [Скальпинг · ${acc.name}] ${draft.pair} открыт ${isShort ? 'SHORT' : 'LONG'} #${id} @ ${entry}, объём ${order.qty} (маржа ${realStake}$ ×${leverage}): ${draft.note || ''}. Трейлинг включится с ${roundPrice(pos.tp)}.${coinOpen.length > 0 ? ` По монете открыта нога ${isShort ? 'LONG' : 'SHORT'} #${coinOpen.map((t) => t.trade_id).join(', #')} — она отдельная позиция, скальп её не трогает.` : ''}`,
         { userId }
       );
       broadcastTradeLifecycleEvent('trade:opened', trade);
