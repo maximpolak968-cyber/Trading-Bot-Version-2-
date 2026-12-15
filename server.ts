@@ -57,6 +57,7 @@ import {
   getExchangeTakerFeeRate,
   fetchExchangeOpenPositions,
   fetchExchangeClosedPnl,
+  combineClosedPnlRecords,
   fetchBinanceFills,
   fetchBinanceAccountAssetsRaw,
   ensureExchangeHedgeMode,
@@ -3751,16 +3752,26 @@ async function syncPositionsAndHistoryFromExchanges(
               t.pair === pos.pair &&
               t.is_short === pos.is_short
           );
-          // Позицию по этой монете и стороне бот только что закрыл (снимок позиций взят до закрытия) — это не новая
-          // позиция, а остаток устаревшего снимка: не заводим её дублем
-          const recentlyClosedSame = tradesStore.find(
-            (t) =>
-              !t.is_open &&
-              tradeMatchesAccount(t, acc, targetAccountId) &&
-              t.pair === pos.pair &&
-              t.is_short === pos.is_short &&
-              Number(t.close_timestamp || 0) > Date.now() - 3 * 60_000
-          );
+          // Позицию по этой монете и стороне только что закрыли, а снимок позиций взят до закрытия — это остаток устаревшего
+          // снимка, не заводим его дублем. Остаток узнаём по той же цене входа и объёму (или биржа не меняла позицию после
+          // закрытия). Новую позицию, открытую сразу после закрытия (вход по другой цене), заводим сразу, а не через 3 минуты.
+          const recentlyClosedSame = tradesStore.find((t) => {
+            if (
+              t.is_open ||
+              !tradeMatchesAccount(t, acc, targetAccountId) ||
+              t.pair !== pos.pair ||
+              t.is_short !== pos.is_short
+            ) {
+              return false;
+            }
+            const closedAt = Number(t.close_timestamp || 0);
+            if (closedAt <= Date.now() - 3 * 60_000) return false;
+            const sameEntry =
+              Math.abs(Number(t.open_rate || 0) - pos.entry_price) <= Math.max(1e-12, pos.entry_price * 1e-4);
+            const sameSize = Math.abs(Number(t.amount || 0) - pos.size) <= Math.max(1e-9, pos.size * 0.01);
+            const notChangedSinceClose = pos.updated_time > 0 && pos.updated_time <= closedAt;
+            return (sameEntry && sameSize) || notChangedSinceClose;
+          });
           if (
             raceExisting ||
             recentlyClosedSame ||
@@ -3894,8 +3905,8 @@ async function syncPositionsAndHistoryFromExchanges(
         const consumedClosedKeys = new Set<string>();
 
         for (const localTrade of disappearedTrades) {
-          const matchedClosed = closedPnlRes.success
-            ? closedPnlRes.closed.find((c) => {
+          const combined = closedPnlRes.success
+            ? combineClosedPnlRecords(closedPnlRes.closed.filter((c) => {
                 const cKey = `${c.order_id}:${c.updated_time}:${c.pair}:${c.is_short ? 'S' : 'L'}`;
                 return (
                   !consumedClosedKeys.has(cKey) &&
@@ -3903,8 +3914,17 @@ async function syncPositionsAndHistoryFromExchanges(
                   (c.is_short === localTrade.is_short || c.order_id.startsWith('inc-')) &&
                   c.updated_time >= Math.max(minValidTs, (localTrade.open_timestamp || 0) - 5_000)
                 );
-              })
+              }), localTrade.amount)
             : undefined;
+          const matchedClosed = combined?.record;
+
+          // Записей меньше, чем объём позиции: биржа ещё не отдала вторую часть закрытия — подождём до 4 проверок / 30 секунд
+          if (combined && !combined.complete) {
+            const prevMiss = missingFromExchangeCountByTrade.get(localTrade.trade_id);
+            const nextMiss = { count: (prevMiss?.count || 0) + 1, firstMissingAt: prevMiss?.firstMissingAt || Date.now() };
+            missingFromExchangeCountByTrade.set(localTrade.trade_id, nextMiss);
+            if (nextMiss.count < 4 || Date.now() - nextMiss.firstMissingAt < 30_000) continue;
+          }
 
           if (!matchedClosed) {
             // КРИТИЧЕСКАЯ ЗАЩИТА: если в истории закрытых сделок биржи (closed-pnl / userTrades) НЕТ записи о закрытии этой позиции,
@@ -3951,8 +3971,9 @@ async function syncPositionsAndHistoryFromExchanges(
           }
 
           missingFromExchangeCountByTrade.delete(localTrade.trade_id);
-          const matchedKey = `${matchedClosed.order_id}:${matchedClosed.updated_time}:${matchedClosed.pair}:${matchedClosed.is_short ? 'S' : 'L'}`;
-          consumedClosedKeys.add(matchedKey);
+          for (const c of combined!.parts) {
+            consumedClosedKeys.add(`${c.order_id}:${c.updated_time}:${c.pair}:${c.is_short ? 'S' : 'L'}`);
+          }
 
           if (matchedClosed.entry_price > 0 && !matchedClosed.order_id.startsWith('inc-')) {
             localTrade.open_rate = roundPrice(matchedClosed.entry_price);
@@ -10891,12 +10912,18 @@ async function startServer() {
               closed: [],
             }));
             if (closedPnlRes.success && closedPnlRes.closed.length > 0) {
-              const matched = closedPnlRes.closed.find(
-                (c) =>
-                  c.pair === trade.pair &&
-                  (c.is_short === trade.is_short || c.order_id.startsWith('inc-')) &&
-                  c.updated_time >= (trade.open_timestamp || 0) - 120_000
+              const combined = combineClosedPnlRecords(
+                closedPnlRes.closed.filter(
+                  (c) =>
+                    c.pair === trade.pair &&
+                    (c.is_short === trade.is_short || c.order_id.startsWith('inc-')) &&
+                    c.updated_time >= (trade.open_timestamp || 0) - 120_000
+                ),
+                trade.amount
               );
+              // вторая часть закрытия ещё не появилась в истории — повторим запрос
+              if (combined && !combined.complete && attempt === 0) continue;
+              const matched = combined?.record;
               if (matched) {
                 if (matched.entry_price > 0 && !matched.order_id.startsWith('inc-')) {
                   trade.open_rate = roundPrice(matched.entry_price);

@@ -248,6 +248,17 @@ export function sanitizePositionMarginUsdt(
   return Number(m.toFixed(2));
 }
 
+/**
+ * Маржа позиции Bybit. В режиме хеджа Bybit почти не берёт маржу с меньшей ноги (positionIM ≈ только комиссия закрытия, 0.07$),
+ * из-за этого на сайте страховка выглядела пустой, а лимит маржи считался не так, как на Binance. В таком случае берём
+ * расчётную маржу: объём / плечо.
+ */
+export function bybitPositionMarginUsdt(rawIm: number, size: number, entryPrice: number, leverage: number): number {
+  const nominal = sanitizePositionMarginUsdt(0, size, entryPrice, leverage);
+  const m = sanitizePositionMarginUsdt(rawIm, size, entryPrice, leverage);
+  return m < nominal * 0.5 ? nominal : m;
+}
+
 export function sanitizeWalletUsedMarginUsdt(
   rawUsedMargin: number | string | undefined | null,
   walletBalance: number,
@@ -2267,7 +2278,7 @@ export function ensureBybitPrivateUserStream(
               const lev = Math.max(1, Math.round(Number(rawP.leverage || prevPos?.leverage || 25)));
               const rawIm = Number(rawP.positionIM || rawP.positionBalance || 0);
               const prevSizeChanged = !prevPos || Math.abs(prevPos.size - size) > 1e-6;
-              const sanitizedIm = sanitizePositionMarginUsdt(rawIm, size, entryPrice, lev);
+              const sanitizedIm = rawIm > 0 ? bybitPositionMarginUsdt(rawIm, size, entryPrice, lev) : 0;
               const sanitizedPrevIm =
                 !prevSizeChanged && prevPos?.margin_usdt
                   ? sanitizePositionMarginUsdt(prevPos.margin_usdt, size, entryPrice, lev)
