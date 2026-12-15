@@ -17,6 +17,7 @@ import {
   cleanSymbolToPair,
   setBybitWsTimeOffset,
   sanitizePositionMarginUsdt,
+  bybitPositionMarginUsdt,
   resolvePositionMarkPrice,
   sanitizeWalletUsedMarginUsdt,
 } from './exchangeWebSocket.ts';
@@ -3377,7 +3378,7 @@ export async function testExchangeConnection(
                     if (seenBybitPos.has(posKey)) continue;
                     seenBybitPos.add(posKey);
                     const rawIm = Number(p.positionIM || p.positionBalance || 0);
-                    const marginUsdt = sanitizePositionMarginUsdt(rawIm, size, entryPrice, lev);
+                    const marginUsdt = bybitPositionMarginUsdt(rawIm, size, entryPrice, lev);
                     const hasExactRestUpl =
                       p.unrealisedPnl !== undefined &&
                       p.unrealisedPnl !== null &&
@@ -4078,7 +4079,7 @@ export async function fetchExchangeOpenPositions(
               if (seenPosKeys.has(posKey)) continue;
               seenPosKeys.add(posKey);
               const rawIm = Number(p.positionIM || p.positionBalance || 0);
-              const marginUsdt = sanitizePositionMarginUsdt(rawIm, size, entryPrice, lev);
+              const marginUsdt = bybitPositionMarginUsdt(rawIm, size, entryPrice, lev);
               const tp = Number(p.takeProfit || 0);
               const sl = Number(p.stopLoss || 0);
               const cTime = Number(p.createdTime || p.updatedTime || Date.now());
@@ -4740,6 +4741,46 @@ export async function fetchBinanceFills(
     }
   }
   return { success: false, fills: [], error: lastErr || 'no host' };
+}
+
+/**
+ * Итог закрытия позиции из истории биржи. Биржа может закрыть ногу несколькими ордерами (Bybit «закрыть всё» делит большую ногу
+ * надвое) — раньше брали одну запись, и в журнал попадала часть объёма и PnL. Собираем записи от свежих к старым, пока
+ * их объём не покроет позицию. complete=false — записей пока меньше объёма (биржа ещё не всё отдала).
+ * matching — записи этой монеты и стороны за время жизни сделки.
+ */
+export function combineClosedPnlRecords(
+  matching: ExchangeClosedPnlItem[],
+  amount: number
+): { record: ExchangeClosedPnlItem; parts: ExchangeClosedPnlItem[]; complete: boolean } | undefined {
+  if (matching.length === 0) return undefined;
+  const sorted = [...matching].sort((a, b) => b.updated_time - a.updated_time);
+  // записи income (inc-) — уже готовый итог без точного объёма
+  if (sorted[0].order_id.startsWith('inc-')) return { record: sorted[0], parts: [sorted[0]], complete: true };
+  const parts: ExchangeClosedPnlItem[] = [];
+  let qty = 0;
+  for (const c of sorted) {
+    if (c.order_id.startsWith('inc-')) continue;
+    if (parts.length > 0 && (qty >= amount * 0.995 || qty + c.qty > amount * 1.005)) break;
+    parts.push(c);
+    qty += c.qty;
+  }
+  const complete = qty >= amount * 0.995;
+  if (parts.length === 1) return { record: parts[0], parts, complete };
+  const sum = (f: (c: ExchangeClosedPnlItem) => number) => Number(parts.reduce((s, c) => s + f(c), 0).toFixed(6));
+  return {
+    record: {
+      ...parts[0],
+      qty: sum((c) => c.qty),
+      entry_price: parts.reduce((s, c) => s + c.entry_price * c.qty, 0) / qty,
+      exit_price: parts.reduce((s, c) => s + c.exit_price * c.qty, 0) / qty,
+      closed_pnl: sum((c) => c.closed_pnl),
+      open_fee: sum((c) => c.open_fee),
+      close_fee: sum((c) => c.close_fee),
+    },
+    parts,
+    complete,
+  };
 }
 
 export async function fetchExchangeClosedPnl(
