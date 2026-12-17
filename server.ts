@@ -2039,6 +2039,10 @@ function recalculateTradeMetrics(trade: FreqtradeTrade, resetLevels = false) {
     trade.min_profitable_tp = roundPrice(rawMinProfitableTp);
   }
 
+  // Прибыль страховки забрали и открыли её заново: пара снова полная, поэтому основная идёт к своей обычной цели,
+  // а банк учитывается в сумме пары. К безубытку пары цель подтягивается, только когда основная осталась одна.
+  const bankMovesTarget = bankedProfitUsdt > 0 && !findOpenHedgeCounterpart(trade);
+
   const tpMove = (trade.dca_count || 0) > 0 ? 0.018 : 0.024;
 
   // Проверяем, не переведена ли позиция в режим сопровождения импульса со стопом в БУ/плюс (Раздел 5Б / 5В / Сценарий 2)
@@ -2057,7 +2061,7 @@ function recalculateTradeMetrics(trade: FreqtradeTrade, resetLevels = false) {
     // Оставляем ровно тот TP, который выставил пользователь
   } else if (hasActiveBounceTrailTp) {
     // Сохраняем целевой тейк на продолжение отскока при защищённом стопе в БУ (Раздел 5Б / 5В / Сценарий 2)
-  } else if (((trade.dca_count || 0) >= 1 || bankedProfitUsdt > 0) && trade.min_profitable_tp) {
+  } else if (((trade.dca_count || 0) >= 1 || bankMovesTarget) && trade.min_profitable_tp) {
     // После разворотного усреднения и/или фиксации страховочной ноги (Сценарий 3.4 и Раздел 5Б/5В)
     // подтягиваем рабочий TP к точке схлопывания корзины P_BE_cycle!
     trade.take_profit_abs = trade.min_profitable_tp;
@@ -3087,6 +3091,70 @@ function tradeMatchesAccount(
   return t.account_id === targetAccountId || t.account_id === acc.id;
 }
 
+/** Открытая вторая нога хеджа: та же монета и аккаунт, другая сторона. Скальп в пару не входит. */
+function findOpenHedgeCounterpart(trade: FreqtradeTrade): FreqtradeTrade | undefined {
+  if (isLiveScalpTrade(trade)) return undefined;
+  const acc = resolveExchangeAccountRecord(trade.account_id || 'master');
+  const scopeId = acc ? getTargetAccountIdForRecord(acc) : '';
+  return tradesStore.find(
+    (s) =>
+      s.is_open &&
+      s.trade_id !== trade.trade_id &&
+      s.pair === trade.pair &&
+      !!s.is_short !== !!trade.is_short &&
+      !isLiveScalpTrade(s) &&
+      (acc
+        ? tradeMatchesAccount(s, acc, scopeId)
+        : (s.account_id || 'master') === (trade.account_id || 'master') &&
+          resolveTradeUserId(s) === resolveTradeUserId(trade))
+  );
+}
+
+/** Итог закрытой страховки, уже учтённый в банке основной ноги: id страховки → основная нога и сумма. */
+const creditedInsuranceLegs = new Map<number, { primaryId: number; net: number }>();
+
+/**
+ * Зачисляет итог закрытой страховки в банк открытой основной ноги и пересчитывает её цель. Вызывается при любом закрытии
+ * страховки: ботом, кнопкой на сайте или прямо на бирже (раньше закрытую на бирже прибыль основная нога не видела и ждала
+ * цену дальше, чем нужно). Повторный вызов по той же страховке (биржа уточнила итог) меняет банк только на разницу.
+ * Минус повторно открытой страховки уменьшает банк, но не ниже нуля.
+ */
+function creditInsuranceToPrimary(insurance: FreqtradeTrade): FreqtradeTrade | null {
+  if (insurance.is_open || insurance.campaign_role === 'primary' || isLiveScalpTrade(insurance)) return null;
+  const prev = creditedInsuranceLegs.get(insurance.trade_id);
+  const primary = prev
+    ? tradesStore.find((t) => t.is_open && t.trade_id === prev.primaryId)
+    : findOpenHedgeCounterpart(insurance);
+  // Роль есть хотя бы у одной ноги: только что открытую заново страховку бот связывает с основной не сразу
+  if (!primary || primary.campaign_role === 'insurance') return null;
+  if (insurance.campaign_role !== 'insurance' && primary.campaign_role !== 'primary') return null;
+  // Страховка закрылась раньше, чем открылась эта основная нога, — она из прошлой пары
+  if (!prev && (insurance.close_timestamp || Date.now()) < (primary.open_timestamp || 0)) return null;
+  const net = Number((insurance.net_profit ?? insurance.profit_abs ?? 0).toFixed(4));
+  if (!Number.isFinite(net)) return null;
+  creditedInsuranceLegs.set(insurance.trade_id, { primaryId: primary.trade_id, net });
+  const oldBank = Math.max(0, Number(primary.campaign_banked_profit || 0));
+  const newBank = Number(Math.max(0, oldBank + net - (prev?.net || 0)).toFixed(4));
+  if (newBank === oldBank) return null;
+  primary.campaign_banked_profit = newBank;
+  recalculateTradeMetrics(primary, false);
+  sqliteDb.upsertTrade(primary);
+  return primary;
+}
+
+/** То же для закрытий вне торгового цикла (на бирже или кнопкой): обновляет сайт и пишет в журнал. */
+function creditExternallyClosedInsurance(insurance: FreqtradeTrade): void {
+  const primary = creditInsuranceToPrimary(insurance);
+  if (!primary) return;
+  broadcastTradeLifecycleEvent('trade:updated', primary);
+  appendLog(
+    'freqtrade.bot.hedge',
+    'INFO',
+    `💰 [${insurance.pair}] Страховка #${insurance.trade_id} закрыта с итогом ${insurance.net_profit ?? insurance.profit_abs}$ — учтено в основной ноге #${primary.trade_id}. Банк пары: ${primary.campaign_banked_profit}$, цель основной: ${primary.take_profit_abs}$.`,
+    { userId: resolveTradeUserId(primary) }
+  );
+}
+
 function getAccountCredentialsFromStore(
   accOrId: ExchangeAccountRecord | string | undefined
 ) {
@@ -3960,6 +4028,7 @@ async function syncPositionsAndHistoryFromExchanges(
             recalculateTradeMetrics(localTrade, false);
             sqliteDb.upsertTrade(localTrade);
             broadcastTradeLifecycleEvent('trade:closed', localTrade);
+            creditExternallyClosedInsurance(localTrade);
             anyLifecycleChange = true;
             appendLog(
               `freqtrade.exchange.${acc.exchange}`,
@@ -4012,6 +4081,7 @@ async function syncPositionsAndHistoryFromExchanges(
 
           sqliteDb.upsertTrade(localTrade);
           broadcastTradeLifecycleEvent('trade:closed', localTrade);
+          creditExternallyClosedInsurance(localTrade);
           anyLifecycleChange = true;
           appendLog(
             `freqtrade.exchange.${acc.exchange}`,
@@ -4074,6 +4144,7 @@ async function syncPositionsAndHistoryFromExchanges(
               recalculateTradeMetrics(closedTrade, false);
               sqliteDb.upsertTrade(closedTrade);
               broadcastTradeLifecycleEvent('trade:updated', closedTrade);
+              if (creditedInsuranceLegs.has(closedTrade.trade_id)) creditExternallyClosedInsurance(closedTrade);
               anyLifecycleChange = true;
             }
           }
@@ -4386,7 +4457,8 @@ async function applyLegTakeProfit(trade: FreqtradeTrade, context: string): Promi
     !trade.is_open ||
     trade.tp_manual_override ||
     (trade.dca_count || 0) > 0 ||
-    (trade.campaign_banked_profit || 0) > 0 ||
+    // банк есть, а страховки нет — цель основной уже стоит на безубытке пары
+    ((trade.campaign_banked_profit || 0) > 0 && !findOpenHedgeCounterpart(trade)) ||
     !(trade.open_rate > 0)
   ) {
     return false;
@@ -4428,7 +4500,13 @@ async function linkOppositeLegsIntoCampaigns(): Promise<void> {
     if (longs.length !== 1 || shorts.length !== 1) continue;
     const L = longs[0];
     const S = shorts[0];
-    if (L.campaign_id && L.campaign_id === S.campaign_id && L.campaign_role && S.campaign_role) continue;
+    if (L.campaign_id && L.campaign_id === S.campaign_id && L.campaign_role && S.campaign_role) {
+      // Цель основной осталась на безубытке (страховку открыли заново, а свечи в тот раз не загрузились) — повторяем
+      const p = L.campaign_role === 'primary' ? L : S;
+      const tpInProfit = p.is_short ? p.take_profit_abs < p.open_rate : p.take_profit_abs > p.open_rate;
+      if ((p.campaign_banked_profit || 0) > 0 && !tpInProfit) await applyLegTakeProfit(p, 'страховка открыта заново');
+      continue;
+    }
     const notional = (t: FreqtradeTrade) => (t.amount || 0) * (t.open_rate || 0);
     let primary = notional(L) >= notional(S) ? L : S;
     const big = Math.max(notional(L), notional(S));
@@ -4460,6 +4538,8 @@ async function linkOppositeLegsIntoCampaigns(): Promise<void> {
       `🔗 [${L.pair}] Лонг #${L.trade_id} и шорт #${S.trade_id} связаны в хедж-пару: основная — ${primary.is_short ? 'SHORT' : 'LONG'} #${primary.trade_id}, страховка — #${insurance.trade_id}. Дойдёт основная до цели — закроются обе.`,
       { userId: resolveTradeUserId(L) }
     );
+    // тейк основной ноги на бирже (если стоял, пока она была одна) снимаем при ближайшей сверке, а не через 15 минут
+    lastExchangeTpCancelByTrade.delete(primary.trade_id);
     await applyLegTakeProfit(primary, 'пара связана');
     await applyLegTakeProfit(insurance, 'пара связана');
   }
@@ -5648,7 +5728,10 @@ async function runScalpBotCycle(waitForActive = false) {
           );
           const primaryNetPnl = trade.net_profit ?? trade.profit_abs ?? 0;
           const insuranceNetPnl = openSibling.net_profit ?? openSibling.profit_abs ?? 0;
-          const combinedCycleNetPnl = Number((primaryNetPnl + insuranceNetPnl).toFixed(4));
+          // плюс уже забранная прибыль прежних страховок этой пары
+          const pairBankUsdt =
+            Math.max(0, trade.campaign_banked_profit || 0) + Math.max(0, openSibling.campaign_banked_profit || 0);
+          const combinedCycleNetPnl = Number((primaryNetPnl + insuranceNetPnl + pairBankUsdt).toFixed(4));
           // Цена дошла до тейка основной ноги (следующий уровень по тренду)
           const primaryTpHit = trade.is_short
             ? currentPrice <= trade.take_profit_abs || closeExecPrice <= trade.take_profit_abs
@@ -5808,8 +5891,15 @@ async function runScalpBotCycle(waitForActive = false) {
         const isProfitableStopHit = trade.is_short
           ? currentPrice >= trade.stop_loss_abs && trade.stop_loss_abs < trade.open_rate
           : currentPrice <= trade.stop_loss_abs && trade.stop_loss_abs > trade.open_rate;
+        // банк покрывает минус основной; если открыта и страховка — в плюсе должна быть вся пара
+        const pairNetWithBank = openSibling
+          ? (trade.net_profit ?? trade.profit_abs ?? 0) +
+            (openSibling.net_profit ?? openSibling.profit_abs ?? 0) +
+            (trade.campaign_banked_profit || 0)
+          : 1;
         const isBankCoveredStopHit =
           (trade.campaign_banked_profit || 0) > 0 &&
+          pairNetWithBank > 0 &&
           (trade.is_short
             ? currentPrice >= trade.stop_loss_abs
             : currentPrice <= trade.stop_loss_abs);
@@ -5990,9 +6080,12 @@ async function runScalpBotCycle(waitForActive = false) {
       }
 
       // 1C. СЦЕНАРИЙ 3 (Пункт 3.4) и РАЗДЕЛ 5 (Стоп в безубыток + тейк на отскоке L1, Разгрузка L2 и «Откусывание хвоста»)
+      // Страховка открыта (например, её закрыли в плюс и открыли заново) — одну ногу не закрываем: пару закрывает
+      // сценарий 1 выше, когда сумма обеих ног и банка в плюсе.
       if (
-        (trade.campaign_banked_profit !== undefined && trade.campaign_banked_profit !== null && trade.campaign_banked_profit > 0) ||
-        (trade.dca_count || 0) >= 1
+        !openSibling &&
+        ((trade.campaign_banked_profit !== undefined && trade.campaign_banked_profit !== null && trade.campaign_banked_profit > 0) ||
+          (trade.dca_count || 0) >= 1)
       ) {
         if (closeProfitGuard.ok && currentPrice && trade.min_profitable_tp) {
           const reachedMinProfit = trade.is_short
@@ -6460,14 +6553,7 @@ async function runScalpBotCycle(waitForActive = false) {
                         recalculateTradeMetrics(openSibling, false);
                         sqliteDb.upsertTrade(openSibling);
 
-                        const harvestedProfit = Math.max(
-                          0,
-                          Number((openSibling.net_profit ?? openSibling.profit_abs ?? 0).toFixed(4))
-                        );
-                        trade.campaign_banked_profit = Number(
-                          ((trade.campaign_banked_profit || 0) + harvestedProfit).toFixed(4)
-                        );
-                        sqliteDb.upsertTrade(trade);
+                        creditInsuranceToPrimary(openSibling);
                       });
                       broadcastTradeLifecycleEvent('trade:closed', openSibling);
                       appendLog(
@@ -6636,14 +6722,7 @@ async function runScalpBotCycle(waitForActive = false) {
                     openSibling.planned_dca_levels = [];
                     recalculateTradeMetrics(openSibling, false);
                     sqliteDb.upsertTrade(openSibling);
-                    trade.campaign_banked_profit = Number(
-                      (
-                        (trade.campaign_banked_profit || 0) +
-                        Math.max(0, Number((openSibling.net_profit ?? openSibling.profit_abs ?? 0).toFixed(4)))
-                      ).toFixed(4)
-                    );
-                    recalculateTradeMetrics(trade, false);
-                    sqliteDb.upsertTrade(trade);
+                    creditInsuranceToPrimary(openSibling);
                   });
                   broadcastTradeLifecycleEvent('trade:closed', openSibling);
                   broadcastTradeLifecycleEvent('trade:updated', trade);
@@ -10626,6 +10705,7 @@ async function startServer() {
       });
       for (const { trade: t } of tradesToClose) {
         broadcastTradeLifecycleEvent('trade:closed', t);
+        creditExternallyClosedInsurance(t);
       }
       if (closedCount > 0) {
         if (tradesToClose.some(({ trade }) => typeof trade.exchange_realized_pnl !== 'number')) {
@@ -10797,6 +10877,7 @@ async function startServer() {
       { userId: auth.userId }
     );
     broadcastTradeLifecycleEvent('trade:closed', trade);
+    creditExternallyClosedInsurance(trade);
     scheduleScopeStateSync(auth.userId);
     res.json({ result: `Closed trade #${id}`, trade });
   });
@@ -10995,6 +11076,7 @@ async function startServer() {
         { userId: accUserId }
       );
       broadcastTradeLifecycleEvent('trade:closed', trade);
+      creditExternallyClosedInsurance(trade);
       scheduleScopeStateSync(accUserId);
     });
   };
