@@ -7019,7 +7019,7 @@ const INS_RULES_KEY = 'insurance_rules_v1';
 const BTC_PERP_PAIR = 'BTC/USDT:USDT';
 type InsRulesStore = {
   campaigns: Record<string, InsuranceRuleState>;
-  btc: Record<string, { last_bar?: number; retry_at?: number }>;
+  btc: Record<string, { last_bar?: number; retry_at?: number; wait_bar?: number }>;
 };
 let insRulesCache: InsRulesStore | null = null;
 
@@ -7572,7 +7572,11 @@ async function manageAccountBtcHedge(
     return;
   }
   if (open.some((t) => t.pair === BTC_PERP_PAIR && !!t.is_short === isShort && !isAccountBtcHedgeTrade(t))) {
-    log(`Нужна встречная позиция ${isShort ? 'SHORT' : 'LONG'} по BTC, но в эту сторону уже открыта другая сделка по BTC — жду.`);
+    // пишем в журнал раз в 4 часа, а проверяем каждые 10 минут
+    if (rec.wait_bar !== bar) {
+      rec.wait_bar = bar;
+      log(`Нужна встречная позиция ${isShort ? 'SHORT' : 'LONG'} по BTC, но в эту сторону уже открыта другая сделка по BTC — жду, пока она закроется.`);
+    }
     return failLater();
   }
   const t = await rulesOpenLeg(acc, {
