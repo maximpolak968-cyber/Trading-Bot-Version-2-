@@ -2239,6 +2239,8 @@ let blacklist: string[] = [
   'FDUSD/USDT:USDT',
   'BUSD/USDT:USDT',
   'EUR/USDT:USDT',
+  // BTC парами и скальпом не торгуем (решение владельца 18.12.2026); встречную позицию счёта по BTC это не запрещает
+  'BTC/USDT:USDT',
 ];
 let pairLocks: any[] = [];
 const botLogs: Array<{
