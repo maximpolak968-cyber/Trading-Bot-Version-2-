@@ -46,6 +46,18 @@ import {
   isPumpExhaustion,
   calculateWaveTrend,
 } from './src/bot/scalpBotEngine.ts';
+import {
+  INS_RULES,
+  FOUR_HOURS_MS,
+  barStart,
+  isBtcBelowAverage,
+  decideInsuranceMode,
+  adverseAtr,
+  isFalseBreakReversal,
+  btcHedgeWant,
+  btcHedgeNeedsChange,
+  type InsuranceRuleState,
+} from './src/bot/insuranceRules.ts';
 import { SqliteBotDatabase } from './src/bot/sqliteStore.ts';
 import { analyzeReversalHistory } from './src/bot/reversalHistory.ts';
 import {
@@ -479,7 +491,7 @@ function evaluateFastWsTpExit(wsTick: LiveWsTicker): void {
 
   for (const t of tradesStore) {
     if (!t.is_open || t.pair !== wsTick.pair) continue;
-    if (isLiveScalpTrade(t)) continue; // скальп закрывает только его собственный код
+    if (isOutsideHedgeLogic(t)) continue; // скальп закрывает только его собственный код
     // Тикер пришёл из Mainnet — по нему нельзя закрывать Testnet-сделки: у тестовой биржи другие цены.
     // Testnet-сделки проверяет основной цикл по Mark Price самой тестовой биржи.
     if (isTestnetTrade(t)) continue;
@@ -3093,7 +3105,7 @@ function tradeMatchesAccount(
 
 /** Открытая вторая нога хеджа: та же монета и аккаунт, другая сторона. Скальп в пару не входит. */
 function findOpenHedgeCounterpart(trade: FreqtradeTrade): FreqtradeTrade | undefined {
-  if (isLiveScalpTrade(trade)) return undefined;
+  if (isOutsideHedgeLogic(trade)) return undefined;
   const acc = resolveExchangeAccountRecord(trade.account_id || 'master');
   const scopeId = acc ? getTargetAccountIdForRecord(acc) : '';
   return tradesStore.find(
@@ -3102,7 +3114,7 @@ function findOpenHedgeCounterpart(trade: FreqtradeTrade): FreqtradeTrade | undef
       s.trade_id !== trade.trade_id &&
       s.pair === trade.pair &&
       !!s.is_short !== !!trade.is_short &&
-      !isLiveScalpTrade(s) &&
+      !isOutsideHedgeLogic(s) &&
       (acc
         ? tradeMatchesAccount(s, acc, scopeId)
         : (s.account_id || 'master') === (trade.account_id || 'master') &&
@@ -3120,7 +3132,7 @@ const creditedInsuranceLegs = new Map<number, { primaryId: number; net: number }
  * Минус повторно открытой страховки уменьшает банк, но не ниже нуля.
  */
 function creditInsuranceToPrimary(insurance: FreqtradeTrade): FreqtradeTrade | null {
-  if (insurance.is_open || insurance.campaign_role === 'primary' || isLiveScalpTrade(insurance)) return null;
+  if (insurance.is_open || insurance.campaign_role === 'primary' || isOutsideHedgeLogic(insurance)) return null;
   const prev = creditedInsuranceLegs.get(insurance.trade_id);
   const primary = prev
     ? tradesStore.find((t) => t.is_open && t.trade_id === prev.primaryId)
@@ -3628,7 +3640,7 @@ async function syncPositionsAndHistoryFromExchanges(
             Math.abs(existingOpen.take_profit_abs - existingOpen.open_rate) /
               existingOpen.open_rate <
               TP_MIN_DISTANCE_PCT / 100;
-          if (!isLiveScalpTrade(existingOpen) && (hasTooCloseAutoTp || forceReanalyzeOpen)) {
+          if (!isOutsideHedgeLogic(existingOpen) && (hasTooCloseAutoTp || forceReanalyzeOpen)) {
             void enrichImportedPositionMtfLevelsAsync(existingOpen.trade_id, acc, pos, creds);
           }
           recalculateTradeMetrics(existingOpen, false);
@@ -3673,7 +3685,7 @@ async function syncPositionsAndHistoryFromExchanges(
           }
           if (
             !isSimulatedTestApiKey(creds.apiKey) &&
-            !isLiveScalpTrade(existingOpen) && // у скальпа нет фиксированного тейка — выход по трейлингу
+            !isOutsideHedgeLogic(existingOpen) && // у скальпа нет фиксированного тейка — выход по трейлингу
             !hasActiveLockSibling &&
             existingOpen.campaign_role !== 'insurance' &&
             existingOpen.take_profit_abs > 0 &&
@@ -4489,7 +4501,7 @@ async function applyLegTakeProfit(trade: FreqtradeTrade, context: string): Promi
 async function linkOppositeLegsIntoCampaigns(): Promise<void> {
   const groups = new Map<string, FreqtradeTrade[]>();
   for (const t of tradesStore) {
-    if (!t.is_open || isLiveScalpTrade(t)) continue;
+    if (!t.is_open || isOutsideHedgeLogic(t)) continue;
     const key = `${t.account_id || 'master'}|${resolveTradeUserId(t)}|${t.pair}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(t);
@@ -4599,7 +4611,7 @@ async function recalculateOpenTradeTakeProfits(): Promise<void> {
   if (sqliteDb.isMigrationApplied(TP_RECALC_MIGRATION)) return;
   await initializeBotTrades();
   await linkOppositeLegsIntoCampaigns();
-  const candidates = tradesStore.filter((t) => t.is_open && !isLiveScalpTrade(t));
+  const candidates = tradesStore.filter((t) => t.is_open && !isOutsideHedgeLogic(t));
   let dcaChanged = 0;
   // Сначала уровни усреднения основных ног: цель страховки берётся из L1 основной
   for (const trade of candidates) {
@@ -4714,6 +4726,15 @@ const LIVE_SCALP_TAG = 'SCALP_1H';
 /** Сделка реального скальпинга — её ведёт только код ниже */
 function isLiveScalpTrade(t: { enter_tag?: string }): boolean {
   return String(t.enter_tag || '').startsWith(LIVE_SCALP_TAG);
+}
+/** Встречная позиция по BTC на счёт (правила страховки, демо Bybit): её ведёт только manageAccountBtcHedge. */
+const ACCOUNT_BTC_HEDGE_TAG = 'BTC_ACCOUNT_HEDGE';
+function isAccountBtcHedgeTrade(t: { enter_tag?: string }): boolean {
+  return t.enter_tag === ACCOUNT_BTC_HEDGE_TAG;
+}
+/** Сделки, которые логика хеджа не трогает: скальп и встречная позиция по BTC. */
+function isOutsideHedgeLogic(t: { enter_tag?: string }): boolean {
+  return isLiveScalpTrade(t) || isAccountBtcHedgeTrade(t);
 }
 const LIVE_SCALP_STAKE_DEFAULT_PCT = 0.15;
 const LIVE_SCALP_STAKE_MIN_PCT = 0.05;
@@ -5378,8 +5399,13 @@ async function runScalpBotCycle(waitForActive = false) {
     // Лонг и шорт по одной монете (например, подтянутые с биржи) ведём как одну хедж-пару
     await linkOppositeLegsIntoCampaigns().catch(() => {});
 
+    // Правила страховки (демо Bybit): развилка на 4 ATR, предел минуса пары, встречная позиция по BTC
+    await runInsuranceRules(activeAccounts, liveExchangePosMap).catch((e) =>
+      console.error('[insurance-rules] cycle:', e?.message || e)
+    );
+
     const openTrades = tradesStore.filter((t) => {
-      if (!t.is_open || isLiveScalpTrade(t)) return false; // скальп ведёт свой код (watchLiveScalps / runPaperScalpCycle)
+      if (!t.is_open || isOutsideHedgeLogic(t)) return false; // скальп ведёт свой код (watchLiveScalps / runPaperScalpCycle)
       const matchedAcc = resolveExchangeAccountRecord(t.account_id || 'master');
       return Boolean(
         matchedAcc &&
@@ -5436,6 +5462,11 @@ async function runScalpBotCycle(waitForActive = false) {
         trade.exchange_synced_at = Date.now();
       }
       recalculateTradeMetrics(trade, false);
+      // Пару ведут правила страховки (переворот / сбор страховки) — старые сценарии её не трогают
+      if (trade.campaign_id && insuranceRulesOwnsCampaign(trade.campaign_id)) {
+        sqliteDb.upsertTrade(trade);
+        continue;
+      }
 
       // ZERO-LOSS EXCHANGE GUARD: проверяем чистый PnL по фактической цене исполнения стакана (Bid/Ask) и Mark Price
       const execUnrealized =
@@ -5639,6 +5670,7 @@ async function runScalpBotCycle(waitForActive = false) {
       // СЦЕНАРИЙ 6: Затяжной флэт в середине коридора (> 24 часов без доjścia до L1 и без усреднений)
       if (
         openSibling &&
+        !insuranceRulesCampaign(trade.campaign_id) &&
         (trade.dca_count || 0) === 0 &&
         (openSibling.dca_count || 0) === 0 &&
         trade.open_timestamp > 0 &&
@@ -6777,7 +6809,7 @@ async function runScalpBotCycle(waitForActive = false) {
         const accScopeId = getTargetAccountIdForRecord(acc);
         const accOpen = tradesStore.filter((t) => t.is_open && tradeMatchesAccount(t, acc, accScopeId));
         if (accOpen.some((t) => t.pair === pair)) return (bumpStat(acc.id, 'pairAlreadyOpen'), false);
-        if (accOpen.filter((t) => !isLiveScalpTrade(t)).length >= botConfig.max_open_trades) return (bumpStat(acc.id, 'maxOpenTrades'), false);
+        if (accOpen.filter((t) => !isOutsideHedgeLogic(t)).length >= botConfig.max_open_trades) return (bumpStat(acc.id, 'maxOpenTrades'), false);
         const { compoundedBalance: accDeposit } = getCompoundedAccountBalance(acc.id);
         const accUsedMargin = accOpen.reduce((sum, t) => sum + t.stake_amount, 0);
         const ok = accDeposit > 0 && (accUsedMargin / accDeposit) * 100 < 40.0;
@@ -6791,7 +6823,7 @@ async function runScalpBotCycle(waitForActive = false) {
           if ((openedPerAccount.get(acc.id) || 0) >= 3) return false;
           const accScopeId = getTargetAccountIdForRecord(acc);
           const accOpenCount = tradesStore.filter(
-            (t) => t.is_open && !isLiveScalpTrade(t) && tradeMatchesAccount(t, acc, accScopeId)
+            (t) => t.is_open && !isOutsideHedgeLogic(t) && tradeMatchesAccount(t, acc, accScopeId)
           ).length;
           return accOpenCount < botConfig.max_open_trades;
         });
@@ -6906,7 +6938,7 @@ async function runScalpBotCycle(waitForActive = false) {
         const accScopeId = getTargetAccountIdForRecord(acc);
         const accOpen = tradesStore.filter((t) => t.is_open && tradeMatchesAccount(t, acc, accScopeId));
         if (accOpen.some((t) => t.pair === pair)) continue;
-        if (accOpen.filter((t) => !isLiveScalpTrade(t)).length + 2 > botConfig.max_open_trades) continue;
+        if (accOpen.filter((t) => !isOutsideHedgeLogic(t)).length + 2 > botConfig.max_open_trades) continue;
         const { compoundedBalance: accDeposit } = getCompoundedAccountBalance(acc.id);
         const accUsedMargin = accOpen.reduce((sum, t) => sum + t.stake_amount, 0);
         if (accDeposit <= 0 || (accUsedMargin / accDeposit) * 100 >= 40.0) continue;
@@ -6914,6 +6946,17 @@ async function runScalpBotCycle(waitForActive = false) {
         if (!hedgeEval.should_open_hedge) {
           bumpStat(acc.id, 'noSignal');
           continue;
+        }
+        // Правила страховки: BTC парой не торгуем (по нему встречная позиция счёта), шорты — только когда BTC падает
+        if (isInsuranceRulesAccount(acc)) {
+          if (pair.toUpperCase().startsWith('BTC/')) {
+            bumpStat(acc.id, 'rulesNoBtcPair');
+            continue;
+          }
+          if (hedgeEval.primary_side === 'short' && (await getBtcRegimeSide().catch(() => null)) !== 'short') {
+            bumpStat(acc.id, 'rulesShortNeedsBtcDown');
+            continue;
+          }
         }
 
         try {
@@ -6966,6 +7009,635 @@ async function runScalpBotCycle(waitForActive = false) {
   } finally {
     isBotCycleRunning = false;
   }
+}
+
+// ============================================================================================================
+// Правила страховочной ноги, зависящие от BTC (src/bot/insuranceRules.ts). Включены только на демо-счёте Bybit
+// и только для пар, открытых после включения: их состояние хранится в настройке insurance_rules_v1.
+// ============================================================================================================
+const INS_RULES_KEY = 'insurance_rules_v1';
+const BTC_PERP_PAIR = 'BTC/USDT:USDT';
+type InsRulesStore = {
+  campaigns: Record<string, InsuranceRuleState>;
+  btc: Record<string, { last_bar?: number; retry_at?: number }>;
+};
+let insRulesCache: InsRulesStore | null = null;
+
+function loadInsRules(): InsRulesStore {
+  if (insRulesCache) return insRulesCache;
+  let parsed: any = null;
+  try {
+    parsed = JSON.parse(sqliteDb.getSetting(INS_RULES_KEY) || 'null');
+  } catch {
+    parsed = null;
+  }
+  insRulesCache = {
+    campaigns: parsed?.campaigns && typeof parsed.campaigns === 'object' ? parsed.campaigns : {},
+    btc: parsed?.btc && typeof parsed.btc === 'object' ? parsed.btc : {},
+  };
+  return insRulesCache;
+}
+
+function saveInsRules(): void {
+  if (insRulesCache) sqliteDb.setSetting(INS_RULES_KEY, JSON.stringify(insRulesCache));
+}
+
+/** Новые правила страховки — пока только демо-счёт Bybit (реальные счета и Binance работают как раньше). */
+function isInsuranceRulesAccount(acc?: ExchangeAccountRecord | null): boolean {
+  return Boolean(acc && acc.exchange === 'bybit' && acc.is_testnet);
+}
+
+function insuranceRulesCampaign(campaignId?: string): InsuranceRuleState | undefined {
+  return campaignId ? loadInsRules().campaigns[campaignId] : undefined;
+}
+
+/** Пара перешла под новые правила (переворот, сбор страховки) — старый код её не трогает. */
+function insuranceRulesOwnsCampaign(campaignId?: string): boolean {
+  return Boolean(insuranceRulesCampaign(campaignId)?.mode);
+}
+
+function registerInsuranceRulesCampaign(state: InsuranceRuleState): void {
+  const st = loadInsRules();
+  st.campaigns[state.campaign_id] = state;
+  saveInsRules();
+}
+
+function rulesFreeMargin(acc: ExchangeAccountRecord): number {
+  const scope = getTargetAccountIdForRecord(acc);
+  const { compoundedBalance } = getCompoundedAccountBalance(acc.id);
+  const used = tradesStore
+    .filter((t) => t.is_open && tradeMatchesAccount(t, acc, scope))
+    .reduce((s, t) => s + (t.stake_amount || 0), 0);
+  return compoundedBalance - used;
+}
+
+async function rulesMarkPrice(
+  acc: ExchangeAccountRecord,
+  pair: string,
+  liveMap: Map<string, { mark_price: number; unrealized_pnl: number; size: number }>
+): Promise<number> {
+  for (const side of ['L', 'S']) {
+    const p = liveMap.get(`${acc.id}:${pair}:${side}`);
+    if (p && p.mark_price > 0) return p.mark_price;
+  }
+  const { candles } = await fetchRealCandles(pair, '1h', 3);
+  return candles.length ? candles[candles.length - 1].close : 0;
+}
+
+/** Итог ноги по цене price после комиссий (для открытой) или её закрытый итог. */
+function rulesLegNet(t: FreqtradeTrade, price: number, feeRate: number): number {
+  if (!t.is_open) return Number(t.net_profit ?? t.profit_abs ?? 0);
+  const gross = (t.is_short ? t.open_rate - price : price - t.open_rate) * t.amount;
+  return gross - (t.fee_open || 0) - price * t.amount * feeRate;
+}
+
+async function rulesCloseLeg(
+  acc: ExchangeAccountRecord,
+  leg: FreqtradeTrade,
+  reason: string,
+  price: number
+): Promise<boolean> {
+  const scope = getTargetAccountIdForRecord(acc);
+  const done = await withPositionLock(getPosLockKey(leg.account_id || scope, leg.pair, leg.is_short), async () => {
+    if (!leg.is_open) return true;
+    const order = await dispatchOrderToExchangeAccount(acc, {
+      pair: leg.pair,
+      action: 'CLOSE',
+      isShort: leg.is_short,
+      quantity: leg.amount,
+      referencePrice: price,
+      leverage: leg.leverage || 25,
+    });
+    if (!isSimulatedTestApiKey(acc.api_key_raw) && !order?.success) return false;
+    const px = order?.success && order.price > 0 ? roundPrice(order.price) : roundPrice(price);
+    const closeTs = order?.exchange_time && order.exchange_time > 0 ? order.exchange_time : Date.now();
+    sqliteDb.runInTransaction(() => {
+      leg.is_open = false;
+      leg.close_rate = px;
+      leg.current_rate = px;
+      leg.close_timestamp = closeTs;
+      leg.close_date = new Date(closeTs).toISOString().replace('T', ' ').slice(0, 19);
+      if (order?.commission_usdt && order.commission_usdt > 0) leg.fee_close = Number(order.commission_usdt.toFixed(4));
+      leg.exit_reason = reason;
+      leg.trade_state = 'CLOSED';
+      leg.planned_dca_levels = [];
+      recalculateTradeMetrics(leg, false);
+      sqliteDb.upsertTrade(leg);
+      if (leg.campaign_role === 'insurance') creditInsuranceToPrimary(leg);
+    });
+    broadcastTradeLifecycleEvent('trade:closed', leg);
+    return true;
+  });
+  return done;
+}
+
+async function rulesCloseAll(
+  acc: ExchangeAccountRecord,
+  legs: FreqtradeTrade[],
+  reason: string,
+  price: number
+): Promise<boolean> {
+  // сначала страховку: если биржа не даст закрыть вторую ногу, лучше остаться с основной
+  const ordered = [...legs].sort((a, b) => (a.campaign_role === 'insurance' ? -1 : 0) - (b.campaign_role === 'insurance' ? -1 : 0));
+  let ok = true;
+  for (const leg of ordered) {
+    if (!(await rulesCloseLeg(acc, leg, reason, price))) ok = false;
+  }
+  return ok;
+}
+
+async function rulesAddToLeg(
+  acc: ExchangeAccountRecord,
+  leg: FreqtradeTrade,
+  qty: number,
+  price: number,
+  label: string
+): Promise<boolean> {
+  const scope = getTargetAccountIdForRecord(acc);
+  return withPositionLock(getPosLockKey(leg.account_id || scope, leg.pair, leg.is_short), async () => {
+    if (!leg.is_open) return false;
+    const lev = leg.leverage || 25;
+    const order = await dispatchOrderToExchangeAccount(acc, {
+      pair: leg.pair,
+      action: 'DCA',
+      isShort: leg.is_short,
+      quantity: qty,
+      referencePrice: price,
+      leverage: lev,
+    });
+    if (!isSimulatedTestApiKey(acc.api_key_raw) && !order?.success) return false;
+    const fillPrice = order?.success && order.price > 0 ? roundPrice(order.price) : roundPrice(price);
+    const fillQty = order?.success && order.qty > 0 ? order.qty : qty;
+    const addStake = Number(((fillPrice * fillQty) / lev).toFixed(2));
+    const now = Date.now();
+    const nowStr = new Date(now).toISOString().replace('T', ' ').slice(0, 19);
+    sqliteDb.runInTransaction(() => {
+      const newQty = Number((leg.amount + fillQty).toFixed(6));
+      leg.open_rate = roundPrice((leg.open_rate * leg.amount + fillPrice * fillQty) / Math.max(1e-12, newQty));
+      leg.amount = newQty;
+      leg.stake_amount = Number((leg.stake_amount + addStake).toFixed(2));
+      leg.dca_count = (leg.dca_count || 0) + 1;
+      leg.last_dca_date = nowStr;
+      leg.planned_dca_levels = [];
+      leg.next_dca_price = undefined;
+      if (!Array.isArray(leg.orders)) leg.orders = [];
+      leg.orders.push({
+        id: order?.order_id || `ord-${leg.trade_id}-add-${leg.dca_count}`,
+        step: leg.dca_count,
+        label,
+        side: leg.is_short ? 'short' : 'long',
+        price: fillPrice,
+        amount: fillQty,
+        stake_amount: addStake,
+        timestamp: now,
+        date: nowStr,
+      });
+      recalculateTradeMetrics(leg, false);
+      sqliteDb.upsertTrade(leg);
+      sqliteDb.recordOrder({
+        trade_id: leg.trade_id,
+        pair: leg.pair,
+        order_type: 'market',
+        side: leg.is_short ? 'sell' : 'buy',
+        price: fillPrice,
+        amount: fillQty,
+        cost: addStake,
+        fee: Number((fillPrice * fillQty * getExchangeTakerFeeRate(acc.exchange)).toFixed(4)),
+        realized_pnl: 0,
+        action_type: 'INSURANCE_RULES_ADD',
+        notes: `${label} @ ${fillPrice}$`,
+      });
+    });
+    broadcastTradeLifecycleEvent('trade:updated', leg);
+    return true;
+  });
+}
+
+async function rulesOpenLeg(
+  acc: ExchangeAccountRecord,
+  opts: {
+    pair: string;
+    isShort: boolean;
+    qty: number;
+    price: number;
+    enterTag: string;
+    label: string;
+    campaignId?: string;
+    role: 'primary' | 'insurance' | 'standalone';
+    takeProfit?: number;
+    notes: string;
+  }
+): Promise<FreqtradeTrade | null> {
+  const scope = getTargetAccountIdForRecord(acc);
+  const userId = acc.user_id || 'owner';
+  return withPositionLock(getPosLockKey(acc.id, opts.pair, opts.isShort), async () => {
+    const lev = 25;
+    const order = await dispatchOrderToExchangeAccount(acc, {
+      pair: opts.pair,
+      action: 'OPEN',
+      isShort: opts.isShort,
+      quantity: opts.qty,
+      referencePrice: opts.price,
+      leverage: lev,
+    });
+    if (!order?.success || !(order.qty > 0)) return null;
+    const entry = roundPrice(order.price > 0 ? order.price : opts.price);
+    const now = Date.now();
+    const nowStr = new Date(now).toISOString().replace('T', ' ').slice(0, 19);
+    const id = nextTradeId++;
+    const [base, quote] = opts.pair.split(':')[0].split('/');
+    const stake = Number(((entry * order.qty) / lev).toFixed(2));
+    const trade: FreqtradeTrade = {
+      trade_id: id,
+      pair: opts.pair,
+      base_currency: base,
+      quote_currency: quote || 'USDT',
+      is_open: true,
+      is_short: opts.isShort,
+      exchange: acc.exchange,
+      amount: order.qty,
+      initial_amount: order.qty,
+      stake_amount: stake,
+      initial_stake: stake,
+      strategy: 'GlobalHedgeStrategy',
+      timeframe: '4h',
+      enter_tag: opts.enterTag,
+      open_date: nowStr,
+      open_timestamp: now,
+      open_rate: entry,
+      initial_open_rate: entry,
+      dca_count: 0,
+      last_dca_date: null,
+      current_rate: entry,
+      close_date: null,
+      close_timestamp: null,
+      close_rate: null,
+      profit_ratio: 0,
+      profit_pct: 0,
+      profit_abs: 0,
+      take_profit_abs: opts.takeProfit && opts.takeProfit > 0 ? roundPrice(opts.takeProfit) : 0,
+      take_profit_pct: 0,
+      stop_loss_abs: 0,
+      stop_loss_pct: 0,
+      initial_stop_loss_abs: 0,
+      initial_stop_loss_pct: 0,
+      exit_reason: null,
+      leverage: lev,
+      trade_state: 'OPEN',
+      plan_notes: opts.notes,
+      campaign_id: opts.campaignId,
+      campaign_role: opts.role,
+      user_id: userId,
+      account_id: scope,
+      account_name: acc.name,
+      orders: [
+        {
+          id: order.order_id || `ord-${id}-0`,
+          step: 0,
+          label: opts.label,
+          side: opts.isShort ? 'short' : 'long',
+          price: entry,
+          amount: order.qty,
+          stake_amount: stake,
+          timestamp: now,
+          date: nowStr,
+          ...(order.commission_usdt ? { commission_usdt: Number(order.commission_usdt.toFixed(4)) } : {}),
+        } as TradeOrderEntry,
+      ],
+      planned_dca_levels: [],
+    };
+    recalculateTradeMetrics(trade, false);
+    tradesStore.unshift(trade);
+    sqliteDb.upsertTrade(trade);
+    broadcastTradeLifecycleEvent('trade:opened', trade);
+    scheduleScopeStateSync(userId);
+    return trade;
+  });
+}
+
+/** Ведёт одну пару по новым правилам. true — состояние изменилось. */
+async function runInsuranceRulesForCampaign(
+  acc: ExchangeAccountRecord,
+  s: InsuranceRuleState,
+  liveMap: Map<string, { mark_price: number; unrealized_pnl: number; size: number }>,
+  getBtcBelow: () => Promise<boolean | null>
+): Promise<boolean> {
+  const st = loadInsRules();
+  const scope = getTargetAccountIdForRecord(acc);
+  const userId = acc.user_id || 'owner';
+  const all = tradesStore.filter(
+    (t) => t.campaign_id === s.campaign_id && tradeMatchesAccount(t, acc, scope) && !isOutsideHedgeLogic(t)
+  );
+  const legs = all.filter((t) => t.is_open);
+  if (legs.length === 0) {
+    delete st.campaigns[s.campaign_id];
+    return true;
+  }
+  const price = await rulesMarkPrice(acc, s.pair, liveMap);
+  if (!(price > 0) || !(s.atr > 0) || !(s.q0 > 0) || !(s.entry > 0)) return false;
+  const feeRate = getExchangeTakerFeeRate(acc.exchange);
+  const pairNet = () => all.reduce((sum, t) => sum + rulesLegNet(t, price, feeRate), 0);
+  const notional0 = s.q0 * s.entry;
+  const curSide = s.flipped && s.flip_side ? s.flip_side : s.side0;
+  const primary =
+    legs.find((l) => l.campaign_role === 'primary') || legs.find((l) => (l.is_short ? 'short' : 'long') === curSide);
+  const insurance = legs.find((l) => l !== primary);
+  const coin = s.pair.split('/')[0];
+  const now = Date.now();
+  const bar = barStart(now);
+  const log = (msg: string) => appendLog('freqtrade.bot.hedge', 'INFO', `🛡️ [${coin} · ${acc.name}] ${msg}`, { userId });
+  const finish = async (reason: string, text: string) => {
+    const ok = await rulesCloseAll(acc, legs, reason, price);
+    log(`${text} Итог пары ${pairNet().toFixed(2)}$.${ok ? '' : ' Не все ноги закрылись — повторю в следующем цикле.'}`);
+    if (ok) delete st.campaigns[s.campaign_id];
+    return true;
+  };
+
+  // Предел минуса пары: −75% объёма основной ноги на входе
+  const net = pairNet();
+  if (net <= -INS_RULES.lossCap * notional0) {
+    return finish(
+      'insurance_rules_loss_cap',
+      `Минус пары дошёл до ${Math.round(INS_RULES.lossCap * 100)}% объёма входа (${(INS_RULES.lossCap * notional0).toFixed(2)}$) — пара закрыта, чтобы одна монета не утянула счёт.`
+    );
+  }
+
+  if (!s.mode) {
+    if (s.last_bar === bar) return false;
+    s.last_bar = bar;
+    const away = adverseAtr(s.side0, s.entry, price, s.atr);
+    if (!primary || !insurance || (primary.dca_count || 0) > 0 || away < INS_RULES.forkAtr) return true;
+    const below = await getBtcBelow();
+    if (below === null) return true;
+    const mode = decideInsuranceMode(s.side0, below);
+    if (!mode) {
+      log(`Цена ушла на ${away.toFixed(1)} ATR против лонга, BTC выше средней за 80 дней — ведём как сейчас (усреднение у уровней).`);
+      return true;
+    }
+    s.mode = mode;
+    s.mode_at = now;
+    log(
+      mode === 'flip'
+        ? `Цена ушла на ${away.toFixed(1)} ATR против лонга, BTC ниже средней за 80 дней — переворачиваю пару в шорт.`
+        : mode === 'harvest'
+        ? `Цена ушла на ${away.toFixed(1)} ATR против шорта, BTC ниже средней за 80 дней — держу страховку, забираю её прибыль каждые ${INS_RULES.harvestAtr} ATR.`
+        : `Цена ушла на ${away.toFixed(1)} ATR против шорта, а BTC выше средней за 80 дней — закрываю пару.`
+    );
+  }
+
+  if (s.mode === 'cut') {
+    return finish('insurance_rules_cut_short', 'Шорт против растущего рынка закрыт.');
+  }
+
+  if (s.mode === 'flip') {
+    if (!s.flipped) {
+      if (!primary || !insurance) {
+        return finish('insurance_rules_leg_lost', 'Одна нога пары закрылась вне бота — закрываю вторую.');
+      }
+      const want = primary.amount * 2;
+      const add = want - insurance.amount;
+      if (add > 0 && rulesFreeMargin(acc) > (add * price) / (insurance.leverage || 25)) {
+        const ok = await rulesAddToLeg(acc, insurance, add, price, `Переворот: страховка выросла до 2x основной`);
+        if (ok) {
+          sqliteDb.runInTransaction(() => {
+            insurance.campaign_role = 'primary';
+            primary.campaign_role = 'insurance';
+            primary.planned_dca_levels = [];
+            primary.next_dca_price = undefined;
+            recalculateTradeMetrics(primary, false);
+            recalculateTradeMetrics(insurance, false);
+            sqliteDb.upsertTrade(primary);
+            sqliteDb.upsertTrade(insurance);
+          });
+          broadcastTradeLifecycleEvent('trade:updated', primary);
+          s.flipped = true;
+          s.flip_price = price;
+          s.flip_side = insurance.is_short ? 'short' : 'long';
+          s.ev = true;
+          log(
+            `Переворот выполнен @ ${price}$: основная теперь ${s.flip_side.toUpperCase()} ${insurance.amount}, страховка ${primary.amount}. Выход при итоге пары +${(INS_RULES.flipExit * notional0).toFixed(2)}$, стоп пары через ${INS_RULES.flipStopAtr} ATR (${roundPrice(price + (s.flip_side === 'short' ? 1 : -1) * INS_RULES.flipStopAtr * s.atr)}$).`
+          );
+          return true;
+        }
+      }
+      // переворот ждёт маржу — пока цель основной ноги остаётся в силе
+      const tp = primary.take_profit_abs;
+      if (tp > 0 && (primary.is_short ? price <= tp : price >= tp)) {
+        return finish('hedge_both_legs_at_primary_target', `Цена вернулась к цели основной ноги ${tp}$ до переворота — пара закрыта.`);
+      }
+      return false;
+    }
+    if (legs.length < 2) {
+      return finish('insurance_rules_leg_lost', 'Одна нога перевёрнутой пары закрылась вне бота — закрываю вторую.');
+    }
+    const fp = s.flip_price || price;
+    const stopHit =
+      s.flip_side === 'short' ? price >= fp + INS_RULES.flipStopAtr * s.atr : price <= fp - INS_RULES.flipStopAtr * s.atr;
+    if (stopHit) {
+      return finish('insurance_rules_flip_stop', `Цена ушла на ${INS_RULES.flipStopAtr} ATR против переворота — стоп пары.`);
+    }
+    if (net >= INS_RULES.flipExit * notional0) {
+      return finish('insurance_rules_flip_profit', 'Перевёрнутая пара вышла в плюс — закрыта.');
+    }
+    return false;
+  }
+
+  // mode === 'harvest': основная — шорт, страховка — лонг
+  if (!primary) {
+    return finish('insurance_rules_leg_lost', 'Основная нога закрылась вне бота — закрываю страховку.');
+  }
+  let acted = false;
+  const insQty = s.q0 * INS_RULES.insuranceRatio;
+  const reopenInsurance = async (template?: FreqtradeTrade) => {
+    if (rulesFreeMargin(acc) <= (insQty * price) / 25) return null;
+    return rulesOpenLeg(acc, {
+      pair: s.pair,
+      isShort: !primary.is_short,
+      qty: insQty,
+      price,
+      enterTag: template?.enter_tag || `4H_MedTerm_Hedge_${primary.is_short ? 'Long' : 'Short'}_Insurance0.5x`,
+      label: 'Страховка открыта заново (правила страховки)',
+      campaignId: s.campaign_id,
+      role: 'insurance',
+      takeProfit: template?.take_profit_abs,
+      notes: `Страховка пары ${s.campaign_id}: открыта заново после сбора прибыли`,
+    });
+  };
+  if (!insurance) {
+    const t = await reopenInsurance(all.find((x) => x.campaign_role === 'insurance'));
+    if (t) {
+      log(`Страховка открыта заново @ ${t.open_rate}$ (${t.amount}).`);
+      acted = true;
+    }
+  } else {
+    const dir = insurance.is_short ? -1 : 1;
+    if (dir * (price - insurance.open_rate) >= INS_RULES.harvestAtr * s.atr) {
+      const closed = await rulesCloseLeg(acc, insurance, 'insurance_rules_harvest', price);
+      if (closed) {
+        s.ev = true;
+        s.harvests = (s.harvests || 0) + 1;
+        const t = await reopenInsurance(insurance);
+        log(
+          `Прибыль страховки забрана: ${(insurance.net_profit ?? insurance.profit_abs ?? 0).toFixed(2)}$ @ ${insurance.close_rate}$ (сбор №${s.harvests}).${t ? ` Страховка открыта заново @ ${t.open_rate}$.` : ' Открыть заново пока не вышло — повторю.'}`
+        );
+        acted = true;
+      }
+    }
+  }
+  if (!s.averaged && adverseAtr(s.side0, s.entry, price, s.atr) >= INS_RULES.avgMinAtr && s.avg_bar !== bar) {
+    const { candles } = await fetchRealCandles(s.pair, '4h', 200);
+    const closed = candles.filter((c) => c.timestamp < bar);
+    const last = closed[closed.length - 1];
+    if (last && last.timestamp === bar - FOUR_HOURS_MS) {
+      s.avg_bar = bar;
+      const atrNow = closedCandlesAtr([...closed, last]);
+      const sideDir: 1 | -1 = primary.is_short ? -1 : 1;
+      if (isFalseBreakReversal(closed, sideDir, atrNow)) {
+        const addQty = s.q0 * INS_RULES.avgSize;
+        if (rulesFreeMargin(acc) > (addQty * price) / (primary.leverage || 25)) {
+          const ok = await rulesAddToLeg(acc, primary, addQty, price, 'Усреднение на ложном проколе 20-дневного края');
+          if (ok) {
+            s.averaged = 1;
+            s.ev = true;
+            acted = true;
+            log(`Усреднение шорта @ ${price}$ на ложном проколе 20-дневного максимума: новая средняя ${primary.open_rate}$.`);
+          }
+        }
+      }
+    }
+  }
+  if (acted) return true;
+  if (!s.ev) {
+    const tp = primary.take_profit_abs;
+    if (tp > 0 && (primary.is_short ? price <= tp : price >= tp)) {
+      return finish('hedge_both_legs_at_primary_target', `Основная нога дошла до цели ${tp}$ — пара закрыта.`);
+    }
+    return false;
+  }
+  if (net >= INS_RULES.harvestExit * notional0) {
+    return finish('insurance_rules_pair_profit', 'Пара после сбора страховки вышла в плюс — закрыта.');
+  }
+  return false;
+}
+
+/** Встречная позиция по BTC на счёт: держит чистый объём пар не больше 10% кошелька. Раз в 4 часа. */
+async function manageAccountBtcHedge(
+  acc: ExchangeAccountRecord,
+  liveMap: Map<string, { mark_price: number; unrealized_pnl: number; size: number }>
+): Promise<void> {
+  const st = loadInsRules();
+  const rec = (st.btc[acc.id] ||= {});
+  const now = Date.now();
+  const bar = barStart(now);
+  if (rec.last_bar === bar || (rec.retry_at && now < rec.retry_at)) return;
+  const scope = getTargetAccountIdForRecord(acc);
+  const userId = acc.user_id || 'owner';
+  const open = tradesStore.filter((t) => t.is_open && tradeMatchesAccount(t, acc, scope));
+  const btcTrade = open.find((t) => isAccountBtcHedgeTrade(t));
+  let netUsd = 0;
+  for (const t of open) {
+    if (isOutsideHedgeLogic(t)) continue;
+    const px = t.current_rate > 0 ? t.current_rate : t.open_rate;
+    netUsd += (t.is_short ? -1 : 1) * t.amount * px;
+  }
+  const btcPrice = await rulesMarkPrice(acc, BTC_PERP_PAIR, liveMap);
+  const wallet = Number(acc.wallet_balance_usdt ?? acc.balance_usdt ?? 0);
+  if (!(btcPrice > 0) || !(wallet > 0)) return;
+  const cur = btcTrade ? (btcTrade.is_short ? -1 : 1) * btcTrade.amount : 0;
+  const want = btcHedgeWant(netUsd, wallet, btcPrice);
+  rec.last_bar = bar;
+  rec.retry_at = undefined;
+  saveInsRules();
+  if (!btcHedgeNeedsChange(want, cur)) return;
+  const log = (msg: string) => appendLog('freqtrade.bot.hedge', 'INFO', `🛡️ [BTC-страховка счёта · ${acc.name}] ${msg}`, { userId });
+  const failLater = () => {
+    rec.last_bar = undefined;
+    rec.retry_at = Date.now() + 10 * 60_000;
+    saveInsRules();
+  };
+  const reduce = Boolean(btcTrade) && (want === 0 || Math.sign(want) !== Math.sign(cur) || Math.abs(want) < Math.abs(cur));
+  if (reduce && btcTrade) {
+    if (!(await rulesCloseLeg(acc, btcTrade, 'btc_account_hedge_rebalance', btcPrice))) return failLater();
+  }
+  const why = `чистый объём пар ${netUsd >= 0 ? 'в лонг' : 'в шорт'} ${Math.abs(netUsd).toFixed(0)}$ при кошельке ${wallet.toFixed(0)}$`;
+  if (want === 0) {
+    log(`Встречная позиция по BTC закрыта: ${why}.`);
+    return;
+  }
+  const isShort = want < 0;
+  if (btcTrade && !reduce) {
+    const add = Math.abs(want) - Math.abs(cur);
+    if (!(await rulesAddToLeg(acc, btcTrade, Number(add.toFixed(3)), btcPrice, 'BTC-страховка счёта: добавка'))) return failLater();
+    log(`Встречная позиция по BTC увеличена до ${isShort ? 'SHORT' : 'LONG'} ${Math.abs(want)} BTC: ${why}.`);
+    return;
+  }
+  if (open.some((t) => t.pair === BTC_PERP_PAIR && !!t.is_short === isShort && !isAccountBtcHedgeTrade(t))) {
+    log(`Нужна встречная позиция ${isShort ? 'SHORT' : 'LONG'} по BTC, но в эту сторону уже открыта другая сделка по BTC — жду.`);
+    return failLater();
+  }
+  const t = await rulesOpenLeg(acc, {
+    pair: BTC_PERP_PAIR,
+    isShort,
+    qty: Math.abs(want),
+    price: btcPrice,
+    enterTag: ACCOUNT_BTC_HEDGE_TAG,
+    label: `BTC-страховка счёта (${isShort ? 'Шорт' : 'Лонг'})`,
+    role: 'standalone',
+    notes: `Встречная позиция по BTC на счёт: ${why}. Пересчёт раз в 4 часа.`,
+  });
+  if (!t) return failLater();
+  log(`Открыта встречная позиция ${isShort ? 'SHORT' : 'LONG'} ${t.amount} BTC @ ${t.open_rate}$: ${why}.`);
+}
+
+/** Один проход новых правил по всем парам демо-счетов Bybit (до основного цикла по сделкам). */
+async function runInsuranceRules(
+  activeAccounts: ExchangeAccountRecord[],
+  liveMap: Map<string, { mark_price: number; unrealized_pnl: number; size: number }>
+): Promise<void> {
+  const rulesAccounts = activeAccounts.filter((a) => isInsuranceRulesAccount(a));
+  if (rulesAccounts.length === 0) return;
+  const st = loadInsRules();
+  let btcBelow: boolean | null | undefined;
+  const getBtcBelow = async () => {
+    if (btcBelow === undefined) {
+      const { candles } = await fetchRealCandles(BTC_PERP_PAIR, '4h', 600);
+      const bar = barStart(Date.now());
+      btcBelow = isBtcBelowAverage(candles.filter((c) => c.timestamp < bar));
+    }
+    return btcBelow;
+  };
+  let changed = false;
+  for (const s of Object.values(st.campaigns)) {
+    const acc = rulesAccounts.find((a) => a.id === s.account_id);
+    if (!acc) continue;
+    try {
+      if (await runInsuranceRulesForCampaign(acc, s, liveMap, getBtcBelow)) changed = true;
+    } catch (e: any) {
+      console.error(`[insurance-rules] ${s.pair} ${s.campaign_id}:`, e?.message || e);
+    }
+  }
+  if (changed) saveInsRules();
+  for (const acc of rulesAccounts) {
+    try {
+      await manageAccountBtcHedge(acc, liveMap);
+    } catch (e: any) {
+      console.error(`[insurance-rules] BTC hedge ${acc.name}:`, e?.message || e);
+    }
+  }
+}
+
+/** Режим BTC (как у монет: дневной тренд, подтверждённый 4H). 'short' — можно открывать новые шорты по новым правилам. */
+let btcRegimeCache: { ts: number; side: 'long' | 'short' | null } | null = null;
+async function getBtcRegimeSide(): Promise<'long' | 'short' | null> {
+  if (btcRegimeCache && Date.now() - btcRegimeCache.ts < 5 * 60_000) return btcRegimeCache.side;
+  const [{ candles: d1 }, { candles: h4 }] = await Promise.all([
+    fetchRealCandles(BTC_PERP_PAIR, '1d', 1000),
+    fetchRealCandles(BTC_PERP_PAIR, '4h', 1000),
+  ]);
+  const regime = assessMarketRegime(assessTimeframeTrend(d1, '1D'), assessTimeframeTrend(h4, '4H'));
+  const side = regime.allow_entry ? regime.primary_side : null;
+  btcRegimeCache = { ts: Date.now(), side };
+  return side;
 }
 
 /** Закрывает ногу хеджа, оставшуюся без пары из-за отказа биржи по второй ноге. До трёх попыток. */
@@ -7187,6 +7859,23 @@ async function openHedgeCampaign(
   }
   const longTrade = longRes.value;
   const shortTrade = shortRes.value;
+
+  if (isInsuranceRulesAccount(targetAcc)) {
+    const primaryTrade = primarySide === 'long' ? longTrade : shortTrade;
+    const atr = closedCandlesAtr(candles4h);
+    if (primaryTrade && atr > 0) {
+      registerInsuranceRulesCampaign({
+        campaign_id: campaignId,
+        account_id: targetAcc.id,
+        pair: cleanPair,
+        side0: primarySide,
+        entry: primaryTrade.open_rate,
+        q0: primaryTrade.amount,
+        atr,
+        opened: Date.now(),
+      });
+    }
+  }
 
   return { longTrade, shortTrade };
 }
