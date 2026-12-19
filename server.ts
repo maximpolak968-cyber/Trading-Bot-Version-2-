@@ -28,6 +28,7 @@ import {
   findStrongestDcaLevel,
   computeAtrDcaLevels,
   DCA_L1_ATR,
+  DCA_L1_MAX_PCT,
   DCA_L2_ATR,
   detectMarketStructure,
   extractStrongTimeframeLevels,
@@ -53,6 +54,7 @@ import {
   isBtcBelowAverage,
   decideInsuranceMode,
   adverseAtr,
+  entryAtrFromL1,
   isFalseBreakReversal,
   btcHedgeWant,
   btcHedgeNeedsChange,
@@ -5401,7 +5403,7 @@ async function runScalpBotCycle(waitForActive = false) {
     // Лонг и шорт по одной монете (например, подтянутые с биржи) ведём как одну хедж-пару
     await linkOppositeLegsIntoCampaigns().catch(() => {});
 
-    // Правила страховки (демо Bybit): развилка на 4 ATR, предел минуса пары, встречная позиция по BTC
+    // Правила страховки (тестовые Bybit и Binance): развилка на 4 ATR, предел минуса пары, встречная позиция по BTC
     await runInsuranceRules(activeAccounts, liveExchangePosMap).catch((e) =>
       console.error('[insurance-rules] cycle:', e?.message || e)
     );
@@ -7014,8 +7016,8 @@ async function runScalpBotCycle(waitForActive = false) {
 }
 
 // ============================================================================================================
-// Правила страховочной ноги, зависящие от BTC (src/bot/insuranceRules.ts). Включены только на демо-счёте Bybit
-// и только для пар, открытых после включения: их состояние хранится в настройке insurance_rules_v1.
+// Правила страховочной ноги, зависящие от BTC (src/bot/insuranceRules.ts). Включены на тестовых счетах Bybit и Binance:
+// для новых пар и для уже открытых (adoptOpenPairs). Состояние пар хранится в настройке insurance_rules_v1.
 // ============================================================================================================
 const INS_RULES_KEY = 'insurance_rules_v1';
 const BTC_PERP_PAIR = 'BTC/USDT:USDT';
@@ -7044,9 +7046,9 @@ function saveInsRules(): void {
   if (insRulesCache) sqliteDb.setSetting(INS_RULES_KEY, JSON.stringify(insRulesCache));
 }
 
-/** Новые правила страховки — пока только демо-счёт Bybit (реальные счета и Binance работают как раньше). */
+/** Новые правила страховки — только тестовые счета Bybit и Binance (реальные счета работают как раньше). */
 function isInsuranceRulesAccount(acc?: ExchangeAccountRecord | null): boolean {
-  return Boolean(acc && acc.exchange === 'bybit' && acc.is_testnet);
+  return Boolean(acc && (acc.exchange === 'bybit' || acc.exchange === 'binance') && acc.is_testnet);
 }
 
 function insuranceRulesCampaign(campaignId?: string): InsuranceRuleState | undefined {
@@ -7347,7 +7349,10 @@ async function runInsuranceRulesForCampaign(
   const coin = s.pair.split('/')[0];
   const now = Date.now();
   const bar = barStart(now);
-  const log = (msg: string) => appendLog('freqtrade.bot.hedge', 'INFO', `🛡️ [${coin} · ${acc.name}] ${msg}`, { userId });
+  const log = (msg: string) => {
+    console.info(`[insurance-rules] ${acc.name}: ${coin} ${msg}`);
+    appendLog('freqtrade.bot.hedge', 'INFO', `🛡️ [${coin} · ${acc.name}] ${msg}`, { userId });
+  };
   const finish = async (reason: string, text: string) => {
     const ok = await rulesCloseAll(acc, legs, reason, price);
     log(`${text} Итог пары ${pairNet().toFixed(2)}$.${ok ? '' : ' Не все ноги закрылись — повторю в следующем цикле.'}`);
@@ -7551,7 +7556,10 @@ async function manageAccountBtcHedge(
   rec.retry_at = undefined;
   saveInsRules();
   if (!btcHedgeNeedsChange(want, cur)) return;
-  const log = (msg: string) => appendLog('freqtrade.bot.hedge', 'INFO', `🛡️ [BTC-страховка счёта · ${acc.name}] ${msg}`, { userId });
+  const log = (msg: string) => {
+    console.info(`[insurance-rules] ${acc.name}: BTC-страховка счёта: ${msg}`);
+    appendLog('freqtrade.bot.hedge', 'INFO', `🛡️ [BTC-страховка счёта · ${acc.name}] ${msg}`, { userId });
+  };
   const failLater = () => {
     rec.last_bar = undefined;
     rec.retry_at = Date.now() + 10 * 60_000;
@@ -7595,13 +7603,96 @@ async function manageAccountBtcHedge(
   log(`Открыта встречная позиция ${isShort ? 'SHORT' : 'LONG'} ${t.amount} BTC @ ${t.open_rate}$: ${why}.`);
 }
 
-/** Один проход новых правил по всем парам демо-счетов Bybit (до основного цикла по сделкам). */
+/**
+ * Позиции ноября 2026 (до правил входа по тренду, сделки №82–98 на Binance) владелец просил не трогать:
+ * пары с такой ногой остаются на старых правилах. Номер проверяем отдельно — дату могла сменить сверка с биржей.
+ */
+const INS_RULES_LEGACY_BEFORE = Date.parse('2026-11-24T00:00:00Z');
+const INS_RULES_LEGACY_MAX_ID = 200;
+const isLegacyNovemberLeg = (t: FreqtradeTrade): boolean =>
+  t.trade_id < INS_RULES_LEGACY_MAX_ID || (t.open_timestamp > 0 && t.open_timestamp < INS_RULES_LEGACY_BEFORE);
+const insRulesAdoptSkipped = new Set<string>();
+
+/**
+ * Берёт под правила страховки уже открытые пары: обе ноги на месте, усреднений основной не было.
+ * На истории перевод открытых пар почти убрал ликвидации (2021–26: 1 из 101 против 24 из 101, если вести только новые).
+ * Усреднённые основные без страховки остаются на прежних правилах: их перевод на истории ничего не дал.
+ */
+async function adoptOpenPairs(
+  acc: ExchangeAccountRecord,
+  liveMap: Map<string, { mark_price: number; unrealized_pnl: number; size: number }>
+): Promise<void> {
+  const scope = getTargetAccountIdForRecord(acc);
+  const groups = new Map<string, FreqtradeTrade[]>();
+  for (const t of tradesStore) {
+    if (!t.is_open || !t.campaign_id || isOutsideHedgeLogic(t) || !tradeMatchesAccount(t, acc, scope)) continue;
+    if (insuranceRulesCampaign(t.campaign_id) || insRulesAdoptSkipped.has(t.campaign_id)) continue;
+    if (!groups.has(t.campaign_id)) groups.set(t.campaign_id, []);
+    groups.get(t.campaign_id)!.push(t);
+  }
+  for (const [campaignId, legs] of groups) {
+    const primary = legs.find((l) => l.campaign_role === 'primary');
+    const insurance = legs.find((l) => l.campaign_role === 'insurance');
+    if (legs.length !== 2 || !primary || !insurance || primary.is_short === insurance.is_short) continue;
+    if ((primary.dca_count || 0) > 0 || !(primary.open_rate > 0) || !(primary.amount > 0)) continue;
+    const coin = primary.pair.split('/')[0];
+    const skip = (why: string) => {
+      insRulesAdoptSkipped.add(campaignId);
+      console.info(`[insurance-rules] ${acc.name}: ${coin} #${primary.trade_id}/#${insurance.trade_id} остаётся на старых правилах — ${why}`);
+    };
+    if (legs.some(isLegacyNovemberLeg)) {
+      skip('позиция ноября');
+      continue;
+    }
+    const side0: 'long' | 'short' = primary.is_short ? 'short' : 'long';
+    const l1 = primary.planned_dca_levels?.find((l) => l.step === 1)?.price || primary.next_dca_price || 0;
+    let atr = entryAtrFromL1(side0, primary.open_rate, l1, DCA_L1_ATR, DCA_L1_MAX_PCT);
+    if (atr === null) {
+      const { candles } = await fetchRealCandles(primary.pair, '4h', 200);
+      atr = closedCandlesAtr(candles);
+    }
+    const price = await rulesMarkPrice(acc, primary.pair, liveMap);
+    if (!(atr > 0) || !(price > 0)) continue; // нет данных — попробуем в следующем цикле
+    const feeRate = getExchangeTakerFeeRate(acc.exchange);
+    const net = rulesLegNet(primary, price, feeRate) + rulesLegNet(insurance, price, feeRate);
+    const notional0 = primary.amount * primary.open_rate;
+    if (net <= -INS_RULES.lossCap * notional0) {
+      skip(`минус ${net.toFixed(2)}$ уже за пределом убытка, сам перевод закрыл бы пару`);
+      continue;
+    }
+    const away = adverseAtr(side0, primary.open_rate, price, atr);
+    registerInsuranceRulesCampaign({
+      campaign_id: campaignId,
+      account_id: acc.id,
+      pair: primary.pair,
+      side0,
+      entry: primary.open_rate,
+      q0: primary.amount,
+      atr,
+      opened: primary.open_timestamp || Date.now(),
+    });
+    const info = `основная ${side0.toUpperCase()} #${primary.trade_id} @ ${primary.open_rate}$, цена ${price}$ (${away.toFixed(1)} ATR против), итог пары ${net.toFixed(2)}$, предел минуса −${(INS_RULES.lossCap * notional0).toFixed(2)}$`;
+    console.info(`[insurance-rules] ${acc.name}: ${coin} взята под новые правила: ${info}`);
+    appendLog('freqtrade.bot.hedge', 'INFO', `🛡️ [${coin} · ${acc.name}] Открытая пара взята под новые правила страховки: ${info}.`, {
+      userId: acc.user_id || 'owner',
+    });
+  }
+}
+
+/** Один проход новых правил по всем парам тестовых счетов (до основного цикла по сделкам). */
 async function runInsuranceRules(
   activeAccounts: ExchangeAccountRecord[],
   liveMap: Map<string, { mark_price: number; unrealized_pnl: number; size: number }>
 ): Promise<void> {
   const rulesAccounts = activeAccounts.filter((a) => isInsuranceRulesAccount(a));
   if (rulesAccounts.length === 0) return;
+  for (const acc of rulesAccounts) {
+    try {
+      await adoptOpenPairs(acc, liveMap);
+    } catch (e: any) {
+      console.error(`[insurance-rules] adopt ${acc.name}:`, e?.message || e);
+    }
+  }
   const st = loadInsRules();
   let btcBelow: boolean | null | undefined;
   const getBtcBelow = async () => {
