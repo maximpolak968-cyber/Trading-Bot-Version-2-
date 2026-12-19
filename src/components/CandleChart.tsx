@@ -266,6 +266,7 @@ function roundDraggedPrice(val: number): number {
 
 const EXIT_REASON_RU: Record<string, string> = {
   hedge_both_legs_at_primary_target: 'обе ноги хеджа закрыты на цели',
+  hedge_early_exit_stalled: 'ранний выход: у цели, сутки без движения',
   exchange_ws_tp_sync: 'TP на бирже',
   exchange_tp_closed_sync: 'закрыта на бирже (TP)',
   roi_target_tp: 'цель по прибыли',

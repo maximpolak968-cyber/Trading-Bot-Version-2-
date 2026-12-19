@@ -60,6 +60,7 @@ import {
   btcHedgeNeedsChange,
   type InsuranceRuleState,
 } from './src/bot/insuranceRules.ts';
+import { EARLY_EXIT, checkStalledNearTarget, targetProgress } from './src/bot/earlyExit.ts';
 import { SqliteBotDatabase } from './src/bot/sqliteStore.ts';
 import { analyzeReversalHistory } from './src/bot/reversalHistory.ts';
 import {
@@ -5755,7 +5756,30 @@ async function runScalpBotCycle(waitForActive = false) {
         const nearOrBeyondPrimaryTp = trade.is_short
           ? currentPrice <= trade.take_profit_abs * 1.0035
           : currentPrice >= trade.take_profit_abs * 0.9965;
-        if (nearOrBeyondPrimaryTp) {
+        // Ранний выход (только тестовые счета, ноябрьские позиции не трогаем): прошла ≥70% пути к цели и сутки стоит
+        let stalled: { progress: number; stalledHours: number } | null = null;
+        if (
+          isInsuranceRulesAccount(tradeAcc) &&
+          (trade.dca_count || 0) === 0 &&
+          !isLegacyNovemberLeg(trade) &&
+          !isLegacyNovemberLeg(openSibling) &&
+          (targetProgress(trade.open_rate, trade.take_profit_abs, trade.is_short, currentPrice) ?? 0) >= EARLY_EXIT.minProgress
+        ) {
+          const { candles } = await fetchRealCandles(trade.pair, '1h', 1000);
+          const check = checkStalledNearTarget({
+            candles1h: candles,
+            entry: trade.open_rate,
+            target: trade.take_profit_abs,
+            isShort: trade.is_short,
+            openedAt: trade.open_timestamp,
+            now: Date.now(),
+          });
+          if (check.exit) {
+            stalled = check;
+            console.info(`[early-exit] ${tradeAcc?.name}: ${trade.pair} #${trade.trade_id} — ${Math.round(check.progress * 100)}% пути к цели, ${check.stalledHours} ч без продвижения`);
+          }
+        }
+        if (nearOrBeyondPrimaryTp || stalled) {
           // Проверяем 3-фазный разворот от уровня L1 против основного тренда (если мы в шорте, L1 — поддержка, ждём отскок вверх true; если в лонге, L1 — сопротивление, ждём отбой вниз false)
           const isBounceFromSupportAtTp = trade.is_short;
           // Здесь разворот нужен только для фиксации прибыли у цели, поэтому смотрим младший ТФ, но только закрытые свечи
@@ -5778,7 +5802,7 @@ async function runScalpBotCycle(waitForActive = false) {
 
           // Схема C: основная дошла до своего тейка — закрываем ОБЕ ноги вместе, если пара в сумме в плюсе.
           // Разворот подтверждать не нужно: иначе страховка против тренда оставалась бы одна и уходила в минус.
-          if (primaryTpHit && combinedCycleNetPnl > 0.05 && closeProfitGuard.ok) {
+          if ((primaryTpHit || stalled) && combinedCycleNetPnl > 0.05 && closeProfitGuard.ok) {
             // Закрываем ОБЕ позиции: прибыль основной ноги перекрывает минус страховки (перевес 2:1).
             // Сначала страховку: если биржа отклонит закрытие второй ноги, лучше остаться с плюсовой основной.
             for (const leg of [openSibling, trade]) {
@@ -5807,7 +5831,7 @@ async function runScalpBotCycle(waitForActive = false) {
                   leg.current_rate = actualPrice;
                   leg.close_date = nowStr;
                   leg.close_timestamp = now;
-                  leg.exit_reason = 'hedge_both_legs_at_primary_target';
+                  leg.exit_reason = primaryTpHit ? 'hedge_both_legs_at_primary_target' : 'hedge_early_exit_stalled';
                   leg.trade_state = 'CLOSED';
                   leg.planned_dca_levels = [];
                   recalculateTradeMetrics(leg, false);
@@ -5819,7 +5843,9 @@ async function runScalpBotCycle(waitForActive = false) {
             appendLog(
               'freqtrade.bot.hedge',
               'INFO',
-              `🏆 [Пара закрыта у цели] Основная нога #${trade.trade_id} [${trade.pair}] дошла до тейка ${trade.take_profit_abs}$ — обе ноги закрыты вместе, итог пары +${combinedCycleNetPnl}$ (страховка не остаётся одна против тренда).`,
+              primaryTpHit || !stalled
+                ? `🏆 [Пара закрыта у цели] Основная нога #${trade.trade_id} [${trade.pair}] дошла до тейка ${trade.take_profit_abs}$ — обе ноги закрыты вместе, итог пары +${combinedCycleNetPnl}$ (страховка не остаётся одна против тренда).`
+                : `🏆 [Ранний выход] [${trade.pair}] #${trade.trade_id}: пройдено ${Math.round(stalled.progress * 100)}% пути к цели ${trade.take_profit_abs}$, ${stalled.stalledHours} ч без продвижения — обе ноги закрыты, итог пары ${combinedCycleNetPnl.toFixed(2)}$.`,
               { userId: tradeUserId }
             );
             continue;
