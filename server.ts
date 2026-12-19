@@ -2243,6 +2243,9 @@ let blacklist: string[] = [
   'EUR/USDT:USDT',
   // BTC парами и скальпом не торгуем (решение владельца 18.12.2026); встречную позицию счёта по BTC это не запрещает
   'BTC/USDT:USDT',
+  // ETH и BNB — тоже (решение владельца 19.12.2026): слабая волатильность; уже открытые пары бот ведёт до конца
+  'ETH/USDT:USDT',
+  'BNB/USDT:USDT',
 ];
 let pairLocks: any[] = [];
 const botLogs: Array<{
