@@ -1,6 +1,6 @@
 /**
  * Правила страховочной ноги, зависящие от BTC (проверены на истории 2020–21 и 2022–26, расчёт q6 «ИТОГ»).
- * Пока включены только на демо-счёте Bybit и только для пар, открытых после включения.
+ * Включены на тестовых счетах Bybit и Binance: для новых пар и для уже открытых, где обе ноги целы и усреднений не было.
  *
  * Развилка — цена ушла на 4 ATR(4H) против основной ноги (решение раз в 4 часа, пока основная не усреднялась):
  *  - лонг, BTC ниже своей средней за 80 дней → переворот: страховка растёт до 2x основной и становится основной,
@@ -85,6 +85,24 @@ export function isBtcBelowAverage(closed4h: Candle[], days: number = INS_RULES.b
 export function decideInsuranceMode(side: 'long' | 'short', btcBelow: boolean): InsuranceMode | null {
   if (side === 'long') return btcBelow ? 'flip' : null;
   return btcBelow ? 'harvest' : 'cut';
+}
+
+/**
+ * ATR(4H) на входе уже открытой пары — по её же уровню усреднения L1 (он стоит в l1Atr ATR от входа).
+ * null — уровня нет, он с другой стороны от входа или упёрся в потолок l1MaxPct (тогда ATR из него не восстановить).
+ */
+export function entryAtrFromL1(
+  side: 'long' | 'short',
+  entry: number,
+  l1: number,
+  l1Atr: number,
+  l1MaxPct: number
+): number | null {
+  if (!(entry > 0) || !(l1 > 0) || !(l1Atr > 0)) return null;
+  const dist = side === 'long' ? entry - l1 : l1 - entry;
+  const pct = (dist / entry) * 100;
+  if (!(pct >= 0.5) || pct >= l1MaxPct * 0.995) return null;
+  return dist / l1Atr;
 }
 
 /** Насколько цена ушла против основной ноги, в ATR. */
