@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type { ExchangePositionItem, ExchangeClosedPnlItem } from './exchangeConnector.ts';
+import { freeMarginUsdt } from './freeMargin.ts';
 
 export interface LiveWsTicker {
   pair: string;
@@ -462,6 +463,7 @@ function updatePositionsMarkPriceFromTicker(
     if (changed) {
       state.unrealizedPnlUsdt = Number(totalUnrealized.toFixed(4));
       state.equityUsdt = Number((state.walletBalanceUsdt + state.unrealizedPnlUsdt).toFixed(4));
+      state.availableBalanceUsdt = freeMarginUsdt(state.walletBalanceUsdt, state.unrealizedPnlUsdt, state.usedMarginUsdt);
     }
   }
 }
@@ -1856,8 +1858,10 @@ export async function ensureBinancePrivateUserStream(
               sumPosMargin,
               state.positions.length
             );
-            state.availableBalanceUsdt = Number(
-              Math.max(0, state.walletBalanceUsdt - state.usedMarginUsdt).toFixed(2)
+            state.availableBalanceUsdt = freeMarginUsdt(
+              state.walletBalanceUsdt,
+              state.unrealizedPnlUsdt,
+              state.usedMarginUsdt
             );
             state.equityUsdt = Number(
               (state.walletBalanceUsdt + state.unrealizedPnlUsdt).toFixed(4)
@@ -2131,16 +2135,13 @@ export function ensureBybitPrivateUserStream(
               state.positions.length
             );
             const rawAvail = usdtOnly ? 0 : Number(acc.totalAvailableBalance || 0);
-            const avail =
-              rawAvail > 0 && rawAvail <= walletBal - usedMargin + 0.5
-                ? rawAvail
-                : Math.max(0, walletBal - usedMargin);
+            const avail = freeMarginUsdt(walletBal, unrealized, usedMargin, rawAvail > 0 ? rawAvail : undefined);
             if (walletBal >= 0) {
               state.walletBalanceUsdt = walletBal;
               state.unrealizedPnlUsdt = unrealized;
               state.equityUsdt = equity;
               state.usedMarginUsdt = Number(usedMargin.toFixed(2));
-              state.availableBalanceUsdt = Number(avail.toFixed(2));
+              state.availableBalanceUsdt = avail;
               state.wsConnected = true;
               state.updatedAt = Date.now();
               emitAccountUpdate(state);
@@ -2326,8 +2327,10 @@ export function ensureBybitPrivateUserStream(
             sumBybitPosMargin,
             state.positions.length
           );
-          state.availableBalanceUsdt = Number(
-            Math.max(0, state.walletBalanceUsdt - state.usedMarginUsdt).toFixed(2)
+          state.availableBalanceUsdt = freeMarginUsdt(
+            state.walletBalanceUsdt,
+            state.unrealizedPnlUsdt,
+            state.usedMarginUsdt
           );
           state.equityUsdt = Number(
             (state.walletBalanceUsdt + state.unrealizedPnlUsdt).toFixed(4)

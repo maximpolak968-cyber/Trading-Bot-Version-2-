@@ -1,3 +1,4 @@
+import { freeMarginUsdt } from './freeMargin.ts';
 import crypto from 'node:crypto';
 import https from 'node:https';
 import {
@@ -2928,12 +2929,14 @@ export async function testExchangeConnection(
             posMarginSum,
             parsedPositions.length || rawNonZeroPositionsCount
           );
-          const effectiveAvailableBalance =
-            availableBalance > 0 &&
-            availableBalance <= walletBalance - usedMargin + 0.5 &&
-            (usedMargin === 0 || (usdtAsset && Number(usdtAsset.availableBalance || 0) > 0))
+          const effectiveAvailableBalance = freeMarginUsdt(
+            walletBalance,
+            unrealizedPnl,
+            usedMargin,
+            availableBalance > 0 && (usedMargin === 0 || (usdtAsset && Number(usdtAsset.availableBalance || 0) > 0))
               ? availableBalance
-              : Math.max(0, walletBalance - usedMargin);
+              : undefined
+          );
 
           // Защищаем кэш позиций: если в v2/account были ненулевые позиции без entryPrice (parsedPositions.length < rawNonZeroPositionsCount),
           // НЕ перезаписываем кэш пустым списком — fetchExchangeOpenPositions запросит полный v2/account.position (/fapi/v2/positionRisk)
@@ -3440,10 +3443,12 @@ export async function testExchangeConnection(
             );
             const finalEquity =
               resolvedEquity > 0 ? resolvedEquity : finalWalletBal + resolvedUnrealizedPnl;
-            const finalAvail =
-              resolvedAvailable > 0 && resolvedAvailable <= finalWalletBal - resolvedUsedMargin + 0.5
-                ? resolvedAvailable
-                : Math.max(0, finalWalletBal - resolvedUsedMargin);
+            const finalAvail = freeMarginUsdt(
+              finalWalletBal,
+              resolvedUnrealizedPnl,
+              resolvedUsedMargin,
+              resolvedAvailable > 0 ? resolvedAvailable : undefined
+            );
 
             // Сохраняем ПОЛНЫЙ снимок позиций и маржи Bybit в WebSocket-движок только если список позиций реально получен
             const prevBybitWs = getWsAccountLiveState(cleanKey, 86_400_000);
@@ -4364,8 +4369,10 @@ export async function fetchExchangeOpenPositions(
             existingBinanceWs.usedMarginUsdt = Number(
               positions.reduce((s, p) => s + Number(p.margin_usdt || 0), 0).toFixed(2)
             );
-            existingBinanceWs.availableBalanceUsdt = Number(
-              Math.max(0, existingBinanceWs.walletBalanceUsdt - existingBinanceWs.usedMarginUsdt).toFixed(2)
+            existingBinanceWs.availableBalanceUsdt = freeMarginUsdt(
+              existingBinanceWs.walletBalanceUsdt,
+              existingBinanceWs.unrealizedPnlUsdt,
+              existingBinanceWs.usedMarginUsdt
             );
             existingBinanceWs.updatedAt = Date.now();
             existingBinanceWs.lastRestBootstrapAt = Date.now();

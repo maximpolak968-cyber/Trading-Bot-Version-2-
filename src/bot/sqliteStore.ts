@@ -2,6 +2,7 @@ import { createRequire } from 'module';
 import path from 'path';
 import fs from 'fs';
 import os from 'os';
+import { freeMarginUsdt } from './freeMargin';
 import crypto from 'crypto';
 import {
   sanitizePositionMarginUsdt,
@@ -1900,10 +1901,7 @@ export class SqliteBotDatabase {
         const rawUsed = Number(r.used_margin_usdt || 0);
         const usedMargin = sanitizeWalletUsedMarginUsdt(rawUsed, balUsdt, 0, 1);
         const rawAvail = Number(r.available_balance_usdt || 0);
-        const availBal =
-          rawAvail > 0 && rawAvail <= balUsdt - usedMargin + 0.5
-            ? rawAvail
-            : Math.max(0, balUsdt - usedMargin);
+        const availBal = freeMarginUsdt(balUsdt, Number(r.unrealized_pnl || 0), usedMargin, rawAvail > 0 ? rawAvail : undefined);
         return {
           id: String(r.id),
           name: String(r.name),
@@ -1951,10 +1949,7 @@ export class SqliteBotDatabase {
       Number(acc.open_trades_count ?? 1)
     );
     const rawAvail = Number(acc.available_balance_usdt || 0);
-    const availBal =
-      rawAvail > 0 && rawAvail <= balUsdt - usedMargin + 0.5
-        ? rawAvail
-        : Math.max(0, balUsdt - usedMargin);
+    const availBal = freeMarginUsdt(balUsdt, Number(acc.unrealized_pnl || 0), usedMargin, rawAvail > 0 ? rawAvail : undefined);
     const stmt = this.db.prepare(`
       INSERT INTO exchange_accounts (
         id, name, owner_label, exchange, market_type, api_key_masked,

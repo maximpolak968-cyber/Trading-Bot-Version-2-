@@ -61,6 +61,7 @@ import {
   type InsuranceRuleState,
 } from './src/bot/insuranceRules.ts';
 import { EARLY_EXIT, checkStalledNearTarget, targetProgress } from './src/bot/earlyExit.ts';
+import { freeMarginUsdt } from './src/bot/freeMargin.ts';
 import { SqliteBotDatabase } from './src/bot/sqliteStore.ts';
 import { analyzeReversalHistory } from './src/bot/reversalHistory.ts';
 import {
@@ -3893,21 +3894,12 @@ async function syncPositionsAndHistoryFromExchanges(
       const liveWsStateForAvail = getWsAccountLiveState(sanitizeCredentialString(acc.api_key_raw), 120_000);
       if (walletRef > 0) {
         acc.equity_usdt = Number((walletRef + acc.unrealized_pnl).toFixed(4));
-        if (
-          liveWsStateForAvail &&
-          typeof liveWsStateForAvail.availableBalanceUsdt === 'number' &&
-          Number.isFinite(liveWsStateForAvail.availableBalanceUsdt) &&
-          liveWsStateForAvail.availableBalanceUsdt >= 0 &&
-          liveWsStateForAvail.availableBalanceUsdt <= walletRef + Math.max(0, acc.unrealized_pnl) + 1.0
-        ) {
-          acc.available_balance_usdt = Number(liveWsStateForAvail.availableBalanceUsdt.toFixed(2));
-        } else if (acc.used_margin_usdt === 0) {
-          acc.available_balance_usdt = Number(walletRef.toFixed(2));
-        } else {
-          acc.available_balance_usdt = Number(
-            Math.max(0, walletRef + Math.min(0, acc.unrealized_pnl || 0) - acc.used_margin_usdt).toFixed(2)
-          );
-        }
+        acc.available_balance_usdt = freeMarginUsdt(
+          walletRef,
+          acc.unrealized_pnl,
+          acc.used_margin_usdt,
+          liveWsStateForAvail?.availableBalanceUsdt
+        );
       }
       sqliteDb.upsertExchangeAccount(acc);
 
@@ -9015,15 +9007,7 @@ async function startServer() {
       } else {
         allEquityFromExchange = false;
       }
-      const computedFree = Math.max(0, wBal + Math.min(0, aPnl) - aUsed);
-      const aFree =
-        aIsReal &&
-        typeof a.available_balance_usdt === 'number' &&
-        Number.isFinite(a.available_balance_usdt) &&
-        a.available_balance_usdt >= 0 &&
-        a.available_balance_usdt <= wBal + Math.max(0, aPnl) + 1.0
-          ? a.available_balance_usdt
-          : computedFree;
+      const aFree = freeMarginUsdt(wBal, aPnl, aUsed, aIsReal ? a.available_balance_usdt : undefined);
       sumWallet += wBal;
       sumOpenPnl += aPnl;
       sumUsedStake += aUsed;
@@ -10748,16 +10732,7 @@ async function startServer() {
           ? accLocalUsed
           : Number(sanitizedAccUsed.toFixed(2))
         : accLocalUsed;
-    const computedAvail = Number(
-      Math.max(0, walletBal + Math.min(0, liveUnrealized) - usedMargin).toFixed(2)
-    );
-    const availBal =
-      typeof acc.available_balance_usdt === 'number' &&
-      Number.isFinite(acc.available_balance_usdt) &&
-      acc.available_balance_usdt >= 0 &&
-      acc.available_balance_usdt <= walletBal + Math.max(0, liveUnrealized) + 1.0
-        ? Number(acc.available_balance_usdt.toFixed(2))
-        : computedAvail;
+    const availBal = freeMarginUsdt(walletBal, liveUnrealized, usedMargin, acc.available_balance_usdt);
     return serializeAccountForClient({
       ...acc,
       open_trades_count: accOpen.length,
@@ -12010,15 +11985,12 @@ async function startServer() {
           acc.used_margin_usdt = localOpenMargin;
         }
 
-        acc.available_balance_usdt =
-          typeof wsState.availableBalanceUsdt === 'number' &&
-          Number.isFinite(wsState.availableBalanceUsdt) &&
-          wsState.availableBalanceUsdt >= 0 &&
-          wsState.availableBalanceUsdt <= acc.wallet_balance_usdt + Math.max(0, acc.unrealized_pnl || 0) + 1.0
-            ? Number(wsState.availableBalanceUsdt.toFixed(2))
-            : Number(
-                Math.max(0, acc.wallet_balance_usdt + Math.min(0, acc.unrealized_pnl || 0) - (acc.used_margin_usdt || 0)).toFixed(2)
-              );
+        acc.available_balance_usdt = freeMarginUsdt(
+          acc.wallet_balance_usdt,
+          acc.unrealized_pnl || 0,
+          acc.used_margin_usdt || 0,
+          wsState.availableBalanceUsdt
+        );
         if (wsState.positionsSynced) {
           acc.open_trades_count = wsState.positions.length;
         }

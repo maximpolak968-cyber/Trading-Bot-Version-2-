@@ -41,6 +41,7 @@ import { CandleChart, TradeLevelUpdatePayload, QuickOrderFromChartPayload, Rever
 import ReversalHistoryPanel from './ReversalHistoryPanel';
 import PaperScalpPanel, { usePaperScalpData, type PaperPos } from './PaperScalpPanel';
 import TrendRegimeBadge from './TrendRegimeBadge';
+import { freeMarginUsdt } from '../bot/freeMargin';
 import { ProfitPill } from './ProfitPill';
 
 export type RightPanelSection = 'open' | 'scalp' | 'averaged' | 'closed' | 'bot';
@@ -336,14 +337,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
       validBalanceUsedMargin > 0
         ? validBalanceUsedMargin
         : openMarginSum;
-    const rawAvail = Number(balance?.available_balance);
-    const freeMargin =
-      Number.isFinite(rawAvail) &&
-      rawAvail >= 0 &&
-      rawAvail < 1e8 &&
-      (walletBal <= 0 || rawAvail <= walletBal + Math.max(0, openPnlSum) + 1.0)
-        ? rawAvail
-        : Math.max(0, walletBal + Math.min(0, openPnlSum) - usedMargin);
+    const freeMargin = freeMarginUsdt(walletBal, openPnlSum, usedMargin, balance?.available_balance);
     const equityBal = walletBal + openPnlSum;
     return {
       walletBal,
@@ -595,7 +589,7 @@ export const TradeView: React.FC<TradeViewProps> = ({
                   {fmtComma(financialSummary.usedMargin, 2)}$
                 </span>
               </div>
-              <div className="flex flex-col" title="Доступная свободная маржа">
+              <div className="flex flex-col" title="Баланс − открытый минус − маржа в сделках">
                 <span className="text-[#8b949e] text-[9px]">Свободно</span>
                 <span className="text-[#38bdf8] font-semibold tabular-nums">
                   {fmtComma(financialSummary.freeMargin, 2)}$
