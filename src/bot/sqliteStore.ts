@@ -70,6 +70,8 @@ function resolveSqliteDbPath(): string {
 }
 
 const DB_PATH = resolveSqliteDbPath();
+const SIGNALS_KEEP = 5000;
+const SIGNALS_PRUNE_BATCH = 500;
 
 /**
  * Версия секрета подписи сессий. Секреты с версией ниже текущей считаются скомпрометированными:
@@ -131,6 +133,44 @@ export class SqliteBotDatabase {
   constructor(dbPath = DB_PATH) {
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
+    this.pruneSignals();
+  }
+
+  private signalsSincePrune = 0;
+
+  /**
+   * Журнал проверок монет (signals) рос без предела (~26 тыс. строк в день) и 20.12.2026 заполнил диск 500 МБ:
+   * база перестала записывать сделки. Храним последние SIGNALS_KEEP строк; другие таблицы не трогаем.
+   * Удаляем небольшими порциями: на почти полном диске журнал отката большой транзакции не поместился бы.
+   */
+  public pruneSignals(): number {
+    let removed = 0;
+    try {
+      const { lo, hi } = this.db.prepare('SELECT (SELECT MIN(id) FROM signals) AS lo, (SELECT MAX(id) FROM signals) AS hi').get() as { lo: number | null; hi: number | null };
+      if (lo === null || hi === null) return 0;
+      const cutoff = hi - SIGNALS_KEEP;
+      const del = this.db.prepare('DELETE FROM signals WHERE id <= ?');
+      for (let id = lo + SIGNALS_PRUNE_BATCH; ; id += SIGNALS_PRUNE_BATCH) {
+        const upTo = Math.min(id, cutoff);
+        if (upTo < lo) break;
+        removed += Number(del.run(upTo).changes || 0);
+        if (upTo >= cutoff) break;
+      }
+      const num = (name: string) => Number(Object.values((this.db.prepare(`PRAGMA ${name}`).get() as any) || {})[0] || 0);
+      const freeMb = (num('freelist_count') * num('page_size')) / 1048576;
+      if (freeMb > 50) {
+        try {
+          this.db.exec('VACUUM');
+        } catch (e: any) {
+          // места на сжатие не хватило: освобождённые страницы всё равно используются повторно
+          console.warn('[db] файл базы не сжат:', e?.message || e);
+        }
+      }
+      if (removed > 1000) console.info(`[db] журнал проверок монет очищен: удалено ${removed} строк, освобождено около ${freeMb.toFixed(0)} МБ`);
+    } catch (e: any) {
+      console.error('[db] очистка журнала проверок не удалась:', e?.message || e);
+    }
+    return removed;
   }
 
   private initSchema() {
@@ -826,6 +866,10 @@ export class SqliteBotDatabase {
         params.reason,
         JSON.stringify(params.indicators || {})
       );
+      if (++this.signalsSincePrune >= 1000) {
+        this.signalsSincePrune = 0;
+        this.pruneSignals();
+      }
     } catch {
       // ignore
     }
