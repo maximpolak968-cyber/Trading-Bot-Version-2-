@@ -133,16 +133,63 @@ export class SqliteBotDatabase {
   constructor(dbPath = DB_PATH) {
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
-    this.pruneSignals();
+    this.dbFile = dbPath;
+    if (this.pruneSignals() < 0) this.pruneSignalsOnFullDisk();
   }
 
   private signalsSincePrune = 0;
+  private dbFile = '';
+
+  /** Число строк во всех таблицах, кроме signals: очистка не должна их менять. */
+  private countOtherTables(): string {
+    const names = (this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'signals' ORDER BY name").all() as any[]).map((t) => String(t.name));
+    return JSON.stringify(names.map((n) => [n, Number((this.db.prepare(`SELECT COUNT(*) AS c FROM "${n}"`).get() as any).c)]));
+  }
+
+  /**
+   * На диске нет места даже для журнала отката. Держим его в памяти, а на случай сбоя сначала копируем базу
+   * во временную папку (другой диск) и после очистки сверяем целостность и остальные таблицы.
+   */
+  private pruneSignalsOnFullDisk(): void {
+    const copy = path.join(os.tmpdir(), `trades-before-prune-${Date.now()}.sqlite`);
+    let before = '';
+    try {
+      before = this.countOtherTables();
+      fs.copyFileSync(this.dbFile, copy);
+      if (fs.statSync(copy).size !== fs.statSync(this.dbFile).size) throw new Error('копия неполная');
+    } catch (e: any) {
+      console.error('[db] аварийная очистка отменена, нет копии базы:', e?.message || e);
+      try { fs.rmSync(copy, { force: true }); } catch { /* ignore */ }
+      return;
+    }
+    let ok = false;
+    try {
+      this.db.exec('PRAGMA journal_mode = MEMORY');
+      const removed = this.pruneSignals();
+      const integrity = String(Object.values((this.db.prepare('PRAGMA integrity_check').get() as any) || {})[0]);
+      ok = integrity === 'ok' && this.countOtherTables() === before;
+      console.info(`[db] аварийная очистка: удалено ${removed}, целостность ${integrity}, остальные таблицы ${ok ? 'без изменений' : 'НЕ СОВПАЛИ'}, файл ${(fs.statSync(this.dbFile).size / 1048576).toFixed(1)} МБ`);
+    } catch (e: any) {
+      console.error('[db] аварийная очистка не удалась:', e?.message || e);
+    }
+    if (!ok) {
+      this.db.close();
+      fs.copyFileSync(copy, this.dbFile);
+      this.db = new DatabaseSync(this.dbFile);
+      this.db.exec('PRAGMA busy_timeout = 5000');
+      console.error('[db] база восстановлена из копии');
+    } else {
+      this.db.exec('PRAGMA journal_mode = DELETE');
+    }
+    try { fs.rmSync(copy, { force: true }); } catch { /* ignore */ }
+  }
 
   /**
    * Журнал проверок монет (signals) рос без предела (~26 тыс. строк в день) и 20.12.2026 заполнил диск 500 МБ:
    * база перестала записывать сделки. Храним последние SIGNALS_KEEP строк; другие таблицы не трогаем.
    * Удаляем небольшими порциями: на почти полном диске журнал отката большой транзакции не поместился бы.
    */
+  /** Возвращает число удалённых строк или -1 при ошибке. */
   public pruneSignals(): number {
     let removed = 0;
     try {
@@ -169,6 +216,7 @@ export class SqliteBotDatabase {
       if (removed > 1000) console.info(`[db] журнал проверок монет очищен: удалено ${removed} строк, освобождено около ${freeMb.toFixed(0)} МБ`);
     } catch (e: any) {
       console.error('[db] очистка журнала проверок не удалась:', e?.message || e);
+      return -1;
     }
     return removed;
   }
