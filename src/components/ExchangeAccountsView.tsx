@@ -13,6 +13,7 @@ import {
   FlaskConical,
   Globe,
 } from 'lucide-react';
+import { freeMarginUsdt } from '../bot/freeMargin';
 import { ExchangeAccount, SupportedExchange } from '../types/frequi';
 
 interface ExchangeAccountsViewProps {
@@ -487,7 +488,7 @@ export const ExchangeAccountsView: React.FC<ExchangeAccountsViewProps> = ({
                         </div>
                         <div className="text-[10px] text-[#9ca3af] mt-0.5">
                           Маржа: ${(acc.used_margin_usdt ?? 0).toFixed(2)} · Своб: $
-                          {(acc.available_balance_usdt ?? Math.max(0, acc.balance_usdt - (acc.used_margin_usdt ?? 0))).toFixed(2)}
+                          {freeMarginUsdt(acc.balance_usdt, acc.unrealized_pnl ?? 0, acc.used_margin_usdt ?? 0, acc.available_balance_usdt).toFixed(2)}
                         </div>
                       </td>
                       <td className="py-2.5 px-4 font-mono">

@@ -34,6 +34,7 @@ import { CandleChart, TradeLevelUpdatePayload, QuickOrderFromChartPayload } from
 import { PairlistLogsView } from './components/PairlistLogsView';
 import { ExchangeAccountsView } from './components/ExchangeAccountsView';
 import { OfflineIndicator } from './components/PWAInstallButton';
+import { freeMarginUsdt } from './bot/freeMargin';
 import { SiteLoginScreen, SiteSettingsModal, AuthSessionState } from './components/SiteAuthGate';
 
 type ActiveRoute = 'trade' | 'dashboard' | 'chart' | 'accounts' | 'logs';
@@ -359,7 +360,7 @@ export default function App() {
       value: wallet,
       unrealized_pnl: upl,
       used_margin: used,
-      available_balance: Number(viewAccount.available_balance_usdt ?? Math.max(0, wallet - used)),
+      available_balance: freeMarginUsdt(wallet, upl, used, viewAccount.available_balance_usdt),
       equity_balance: Number(viewAccount.equity_usdt ?? wallet + upl),
       symbol: 'USDT',
       starting_capital: Number((wallet - closedPnl).toFixed(2)),
